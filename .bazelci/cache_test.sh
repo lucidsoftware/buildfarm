@@ -18,11 +18,20 @@
 # All of the needed buildfarm services are initialized (redis, server, worker).
 # We ensure that the system can build a set of bazel targets.
 
+set -e
+
 # Run redis container
 docker run --rm -d --name buildfarm-redis --network host redis:7.2.4 --bind localhost
+trap 'docker stop buildfarm-redis >/dev/null || true' EXIT
+
+if [ "${CACHE_EXPECTATIONS:-baseline}" = cdc ]; then
+    CDC_ARTIFACTS=$(mktemp -d /tmp/buildfarm-cdc.XXXXXX)
+    export CDC_ARTIFACTS
+    echo "CDC artifacts: $CDC_ARTIFACTS"
+fi
 
 # Build a container for buildfarm services
-cp `which bazel` bazel
+cp "$(command -v bazel)" bazel
 docker build -t buildfarm .
 
 #Start the servies and do a test build
@@ -30,15 +39,12 @@ docker run \
     --rm \
     -v /tmp:/tmp \
     --network host  \
-    --env CACHE_TEST=$CACHE_TEST \
-    --env BUILDFARM_CONFIG=$BUILDFARM_CONFIG \
-    --env RUN_TEST=$RUN_TEST \
-    --env TEST_ARG1=$TEST_ARG1 \
-    --env TEST_ARG2=$TEST_ARG2 \
-    --env SHA1_TOOLS_REMOTE=$SHA1_TOOLS_REMOTE \
+    --env CACHE_TEST \
+    --env CACHE_EXPECTATIONS \
+    --env CDC_ARTIFACTS \
+    --env BUILDFARM_CONFIG \
+    --env RUN_TEST \
+    --env TEST_ARG1 \
+    --env TEST_ARG2 \
+    --env SHA1_TOOLS_REMOTE \
     buildfarm buildfarm/.bazelci/test_buildfarm_container.sh
-status=$?
-
-docker stop buildfarm-redis
-
-exit $status
