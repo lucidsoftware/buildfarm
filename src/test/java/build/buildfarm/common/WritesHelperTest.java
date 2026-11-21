@@ -64,6 +64,8 @@ public class WritesHelperTest {
     final AtomicInteger closeCount = new AtomicInteger();
     final AtomicInteger cancelCount = new AtomicInteger();
     boolean isReadyValue = true;
+    RuntimeException getOutputFailure;
+    RuntimeException writeFailure;
 
     CapturingWrite() {}
 
@@ -79,6 +81,9 @@ public class WritesHelperTest {
 
     @Override
     public void write(byte[] b, int off, int len) {
+      if (writeFailure != null) {
+        throw writeFailure;
+      }
       chunks.add(ByteString.copyFrom(b, off, len));
     }
 
@@ -111,6 +116,9 @@ public class WritesHelperTest {
     @Override
     public FeedbackOutputStream getOutput(
         long offset, long deadlineAfter, TimeUnit deadlineAfterUnits, Runnable onReadyHandler) {
+      if (getOutputFailure != null) {
+        throw getOutputFailure;
+      }
       return this;
     }
 
@@ -966,6 +974,44 @@ public class WritesHelperTest {
     assertThat(future.isDone()).isTrue();
     ExecutionException thrown = assertThrows(ExecutionException.class, future::get);
     assertThat(thrown).hasCauseThat().isSameInstanceAs(getOutputFailure);
+    assertThat(in.closeCount.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void getOutputThrowsUncheckedPropagatesAndClosesInput() {
+    // An unchecked getOutput failure propagates synchronously and closes the just-opened
+    // InputStream: attachListeners() hasn't run, so cleanup() is not wired to release it.
+    CapturingWrite write = new CapturingWrite();
+    RuntimeException failure = new IllegalStateException("getOutput failed");
+    write.getOutputFailure = failure;
+    CountingInputStream in = new CountingInputStream(new ByteArrayInputStream(new byte[10]));
+
+    RuntimeException thrown =
+        assertThrows(
+            RuntimeException.class,
+            () -> WritesHelper.streamIntoWriteFuture(() -> in, write, digestOf(10), 1, SECONDS));
+
+    assertThat(thrown).isSameInstanceAs(failure);
+    assertThat(in.closeCount.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void writeThrowsUncheckedCancelsWriteAndClosesStreams() {
+    // An unchecked failure while copying fails the upload, so cleanup() cancels the write and
+    // closes both streams, then the failure propagates as before.
+    CapturingWrite write = new CapturingWrite();
+    RuntimeException failure = new IllegalStateException("write failed");
+    write.writeFailure = failure;
+    CountingInputStream in = new CountingInputStream(new ByteArrayInputStream(new byte[10]));
+
+    RuntimeException thrown =
+        assertThrows(
+            RuntimeException.class,
+            () -> WritesHelper.streamIntoWriteFuture(() -> in, write, digestOf(10), 1, SECONDS));
+
+    assertThat(thrown).isSameInstanceAs(failure);
+    assertThat(write.cancelCount.get()).isEqualTo(1);
+    assertThat(write.closeCount.get()).isEqualTo(1);
     assertThat(in.closeCount.get()).isEqualTo(1);
   }
 }

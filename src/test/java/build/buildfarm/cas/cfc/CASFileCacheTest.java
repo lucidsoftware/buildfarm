@@ -1665,6 +1665,44 @@ class CASFileCacheTest {
   }
 
   @Test
+  public void expireEntryFallbackClosesCopiedInput() throws IOException, InterruptedException {
+    // The copy of an expired entry to the delegate opens the blob through the CAS file seam, and
+    // the upload closes it.
+    TrackingCasFileStreams streams = new TrackingCasFileStreams();
+    fileCache.setFileStreamsForTesting(streams);
+    doAnswer(invocation -> new NullWrite())
+        .when(delegate)
+        .getWrite(
+            any(Compressor.Value.class),
+            any(Digest.class),
+            any(UUID.class),
+            any(RequestMetadata.class));
+    byte[] data1 = new byte[22000]; // on-disk: 24576 = maxSizeInBytes
+    Arrays.fill(data1, (byte) 1);
+    ByteString blob1 = ByteString.copyFrom(data1);
+    Digest digest1 = DIGEST_UTIL.compute(blob1);
+    blobs.put(digest1, blob1);
+    Path path1 = fileCache.put(digest1, false).path();
+    decrementReference(path1);
+
+    // Second put triggers eviction of blob1.
+    byte[] data2 = new byte[100];
+    Arrays.fill(data2, (byte) 2);
+    ByteString blob2 = ByteString.copyFrom(data2);
+    Digest digest2 = DIGEST_UTIL.compute(blob2);
+    blobs.put(digest2, blob2);
+    decrementReference(fileCache.put(digest2, false).path());
+    assertThat(fileCache.evictorForTesting().awaitQuiescence(java.time.Duration.ofSeconds(5)))
+        .isTrue();
+
+    assertThat(Files.exists(path1)).isFalse();
+    List<TrackingCasFileStreams.Opened> copied = streams.opened(path1::equals);
+    assertThat(copied).hasSize(1);
+    assertThat(copied.getFirst().kind).isEqualTo(TrackingCasFileStreams.Kind.INPUT);
+    streams.assertAllClosed();
+  }
+
+  @Test
   public void evictionTriggersAtBlockAlignedThreshold() throws IOException, InterruptedException {
     // A large blob fills the cache (on-disk: 24576 = maxSizeInBytes).
     // Adding a small blob should trigger eviction.

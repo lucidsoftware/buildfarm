@@ -29,7 +29,9 @@ class ReadThroughInputStream extends InputStream {
     InputStream open(long offset) throws IOException;
   }
 
+  @GuardedBy("this")
   private InputStream in;
+
   private final InputStreamGenerator localInputStreamConverter;
   private final Write write;
   private final OutputStream out;
@@ -50,6 +52,9 @@ class ReadThroughInputStream extends InputStream {
   @GuardedBy("this")
   private IOException exception = null;
 
+  @GuardedBy("this")
+  private boolean closed = false;
+
   ReadThroughInputStream(
       InputStream in,
       InputStreamGenerator localInputStreamConverter,
@@ -65,22 +70,42 @@ class ReadThroughInputStream extends InputStream {
     remaining = size;
     this.write = write;
     write.getFuture().addListener(this::switchToLocal, directExecutor());
-    out = write.getOutput(1, MINUTES, () -> {});
+    try {
+      out = write.getOutput(1, MINUTES, () -> {});
+    } catch (IOException | RuntimeException e) {
+      InputStream current;
+      synchronized (this) {
+        closed = true;
+        current = this.in;
+        this.in = null;
+      }
+      if (current != null) {
+        CasFileStreams.closeSuppressing(current, e);
+      }
+      throw e;
+    }
   }
 
   private synchronized void switchToLocal() {
+    if (closed) {
+      return;
+    }
     if (!local && localOffset < size) {
       local = true;
-      try {
-        in.close();
-      } catch (IOException e) {
-        // ignore
-      }
+      // Replace in before closing the upstream input. That way in is never pointing at a closed
+      // stream.
+      InputStream upstream = in;
       try {
         in = localInputStreamConverter.open(localOffset);
       } catch (IOException e) {
         in = null;
         exception = e;
+      } finally {
+        try {
+          upstream.close();
+        } catch (IOException e) {
+          // ignore
+        }
       }
       notify(); // wake up a writer
     }
@@ -105,12 +130,21 @@ class ReadThroughInputStream extends InputStream {
   }
 
   @Override
-  public int available() throws IOException {
+  public synchronized int available() throws IOException {
+    if (closed) {
+      throw new ClosedChannelException();
+    }
+    if (exception != null) {
+      throw exception;
+    }
     return in.available();
   }
 
   @Override
   public synchronized int read() throws IOException {
+    if (closed) {
+      throw new ClosedChannelException();
+    }
     if (local) {
       if (exception != null) {
         throw exception;
@@ -136,13 +170,16 @@ class ReadThroughInputStream extends InputStream {
         throw new IOException("premature EOF for delegate");
       }
     } catch (ClosedChannelException e) {
-      // if either in or out are closed, it should be due to a local switch
-      while (!local) {
+      // if either in or out are closed, it should be due to a local switch or a close
+      while (!local && !closed) {
         try {
           wait();
         } catch (InterruptedException intEx) {
           throw new IOException(intEx);
         }
+      }
+      if (closed) {
+        throw e;
       }
       // we reacquire, meaning we should have completed the local switch
       return in.read();
@@ -160,6 +197,9 @@ class ReadThroughInputStream extends InputStream {
 
   @Override
   public synchronized int read(byte[] buf, int ofs, int len) throws IOException {
+    if (closed) {
+      throw new ClosedChannelException();
+    }
     if (local) {
       if (exception != null) {
         throw exception;
@@ -178,13 +218,16 @@ class ReadThroughInputStream extends InputStream {
         throw new IOException("premature EOF for delegate");
       }
     } catch (ClosedChannelException e) {
-      // if either in or out are closed, it should be due to a local switch
-      while (!local) {
+      // if either in or out are closed, it should be due to a local switch or a close
+      while (!local && !closed) {
         try {
           wait();
         } catch (InterruptedException intEx) {
           throw new IOException(intEx);
         }
+      }
+      if (closed) {
+        throw e;
       }
       // we reacquire, meaning we should have completed the local switch
       return in.read(buf, ofs, len);
@@ -197,6 +240,9 @@ class ReadThroughInputStream extends InputStream {
 
   @Override
   public synchronized long skip(long n) throws IOException {
+    if (closed) {
+      throw new ClosedChannelException();
+    }
     if (local) {
       if (exception != null) {
         throw exception;
@@ -216,19 +262,30 @@ class ReadThroughInputStream extends InputStream {
 
   @Override
   public synchronized void close() throws IOException {
+    // A streaming read can close twice: at EOF, and again if completing the call then throws.
+    if (closed) {
+      return;
+    }
+    closed = true;
+    notifyAll();
     if (exception != null) {
       throw exception;
     }
-    if (!local) {
-      if (remaining != 0) {
-        write.reset();
-      } else {
-        try {
-          out.close();
-        } catch (IOException e) {
-          // ignore, may be incomplete
+    try {
+      if (!local) {
+        if (remaining != 0) {
+          write.reset();
+        } else {
+          try {
+            out.close();
+          } catch (IOException e) {
+            // ignore, may be incomplete
+          }
         }
       }
+    } catch (RuntimeException e) {
+      CasFileStreams.closeSuppressing(in, e);
+      throw e;
     }
     in.close();
   }
