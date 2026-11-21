@@ -43,6 +43,7 @@ import io.grpc.Deadline;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.channels.ClosedChannelException;
 import java.nio.file.FileStore;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
@@ -52,7 +53,11 @@ import java.util.List;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 import java.util.function.Predicate;
 import org.junit.After;
@@ -486,7 +491,7 @@ public class CASFileCacheFdTest {
           Write write = getWrite(digest, uuid);
           assertThat(write.getCommittedSize()).isEqualTo(committed);
           try (OutputStream out = write.getOutput(committed, 1, SECONDS, () -> {})) {
-            content.substring(committed).writeTo(out);
+            out.write(content.toByteArray(), committed, content.size() - committed);
           }
           assertThat(write.getFuture().get(5, SECONDS)).isEqualTo(digest.getSize());
           try (InputStream in = Files.newInputStream(blobPath(digest))) {
@@ -495,6 +500,8 @@ public class CASFileCacheFdTest {
           List<Opened> stage = streams.opened(stagePath(digest, uuid)::equals);
           assertThat(stage.stream().map(o -> o.kind).toList())
               .containsExactly(Kind.RESUME_OUTPUT, Kind.INPUT);
+          Opened resume = only(stage.stream().filter(o -> o.kind == Kind.RESUME_OUTPUT).toList());
+          assertThat(resume.writeCount()).isEqualTo(1);
         });
   }
 
@@ -658,6 +665,58 @@ public class CASFileCacheFdTest {
           Opened verification = only(streams.opened(canonicalPath::equals));
           assertThat(verification.kind).isEqualTo(Kind.INPUT);
           assertThat(verification.isClosed()).isTrue();
+        });
+  }
+
+  @Test
+  public void resetRacingWriterEndsWithClosedChannel() throws Exception {
+    // A writer racing a reset always ends with a ClosedChannelException subtype, never the old
+    // unchecked "no bytes written".
+    int races = 20;
+    int chunk = 4096;
+    assertReturnsToBaseline(
+        i -> {
+          for (int race = 0; race < races; race++) {
+            byte[] content = content(1024 * 1024, (long) i * races + race).toByteArray();
+            Digest digest = DIGEST_UTIL.compute(ByteString.copyFrom(content));
+            Write write = getWrite(digest, UUID.randomUUID());
+            OutputStream out = write.getOutput(1, SECONDS, () -> {});
+            AtomicLong written = new AtomicLong();
+            CountDownLatch resetDone = new CountDownLatch(1);
+            FutureTask<Void> writer =
+                new FutureTask<>(
+                    () -> {
+                      int position = 0;
+                      // Stop a chunk short, so that the blob cannot complete before the reset.
+                      while (position + chunk < content.length) {
+                        out.write(content, position, chunk);
+                        position += chunk;
+                        written.set(position);
+                      }
+                      resetDone.await();
+                      out.write(content, position, 1);
+                      return null;
+                    });
+            Thread thread = new Thread(writer, "racing-writer");
+            thread.start();
+            try {
+              long deadline = System.nanoTime() + SECONDS.toNanos(10);
+              while (written.get() == 0 && !writer.isDone() && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+              }
+              write.reset();
+              resetDone.countDown();
+              ExecutionException thrown =
+                  assertThrows(ExecutionException.class, () -> writer.get(10, SECONDS));
+              assertWithMessage("race %s", race)
+                  .that(thrown.getCause())
+                  .isInstanceOf(ClosedChannelException.class);
+            } finally {
+              resetDone.countDown();
+              thread.interrupt();
+              thread.join(SECONDS.toMillis(10));
+            }
+          }
         });
   }
 }
