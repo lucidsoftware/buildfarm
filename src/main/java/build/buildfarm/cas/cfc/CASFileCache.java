@@ -3075,7 +3075,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         off += skipLen;
       }
       if (len > 0) {
-        super.write(b, off, len);
+        out.write(b, off, len);
       }
     }
 

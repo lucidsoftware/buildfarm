@@ -14,14 +14,12 @@
 
 package build.buildfarm.cas.cfc;
 
-import static java.nio.file.StandardOpenOption.APPEND;
-import static java.nio.file.StandardOpenOption.CREATE;
-
+import build.buildfarm.common.io.AsyncFileChannelInputStream;
+import build.buildfarm.common.io.AsyncFileChannelOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.file.Files;
 import java.nio.file.Path;
 
 /**
@@ -52,21 +50,29 @@ interface CasFileStreams {
     }
   }
 
+  /**
+   * We use streams backed by {@code AsynchronousFileChannel} here to avoid a global JVM-wide
+   * Cleaner lock. On large enough CAS nodes that lock can become a bottleneck due to how many file
+   * operations are happening simultaneously.
+   *
+   * <p>You must close the streams returned by these functions because the JVM's Cleaner doesn't
+   * automagically release the FD for you.
+   */
   CasFileStreams DEFAULT =
       new CasFileStreams() {
         @Override
         public InputStream newInputStream(Path path) throws IOException {
-          return Files.newInputStream(path);
+          return AsyncFileChannelInputStream.open(path);
         }
 
         @Override
         public OutputStream newOutputStream(Path path) throws IOException {
-          return Files.newOutputStream(path, CREATE);
+          return AsyncFileChannelOutputStream.create(path);
         }
 
         @Override
         public OutputStream newResumeOutputStream(Path path, long position) throws IOException {
-          return Files.newOutputStream(path, APPEND);
+          return AsyncFileChannelOutputStream.open(path, position);
         }
       };
 }

@@ -52,6 +52,7 @@ final class TrackingCasFileStreams implements CasFileStreams {
     final Throwable openedAt;
     private final SettableFuture<Void> closed = SettableFuture.create();
     private final AtomicInteger closeCount = new AtomicInteger();
+    private final AtomicInteger writeCount = new AtomicInteger();
 
     Opened(Path path, Kind kind) {
       this.path = path;
@@ -65,6 +66,10 @@ final class TrackingCasFileStreams implements CasFileStreams {
 
     int closeCount() {
       return closeCount.get();
+    }
+
+    int writeCount() {
+      return writeCount.get();
     }
 
     void awaitClosed(long timeout, TimeUnit unit) throws Exception {
@@ -330,11 +335,13 @@ final class TrackingCasFileStreams implements CasFileStreams {
 
     @Override
     public void write(int b) throws IOException {
+      record.writeCount.incrementAndGet();
       out.write(b);
     }
 
     @Override
     public void write(byte[] b, int off, int len) throws IOException {
+      record.writeCount.incrementAndGet();
       out.write(b, off, len);
     }
 
