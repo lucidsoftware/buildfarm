@@ -95,6 +95,13 @@ public final class WritesHelper {
       }
       writtenFuture.setException(e);
       return writtenFuture;
+    } catch (RuntimeException e) {
+      try {
+        in.close();
+      } catch (IOException | RuntimeException suppressed) {
+        e.addSuppressed(suppressed);
+      }
+      throw e;
     }
 
     uploader.out = out;
@@ -236,6 +243,11 @@ public final class WritesHelper {
             // write.cancel, so we don't need to cancel here.
             writtenFuture.setException(e);
           }
+        } catch (RuntimeException e) {
+          if (!write.isComplete()) {
+            writtenFuture.setException(e);
+          }
+          throw e;
         }
       }
     }

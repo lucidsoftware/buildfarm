@@ -31,8 +31,6 @@ import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorS
 import static java.lang.String.format;
 import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
 import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
-import static java.nio.file.StandardOpenOption.APPEND;
-import static java.nio.file.StandardOpenOption.CREATE;
 import static java.util.concurrent.TimeUnit.HOURS;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
@@ -271,6 +269,13 @@ public abstract class CASFileCache implements ContentAddressableStorage {
   @VisibleForTesting
   void setFileMoverForTesting(FileMover fileMover) {
     this.fileMover = fileMover;
+  }
+
+  private CasFileStreams fileStreams = CasFileStreams.DEFAULT;
+
+  @VisibleForTesting
+  void setFileStreamsForTesting(CasFileStreams fileStreams) {
+    this.fileStreams = fileStreams;
   }
 
   // One LRU sentinel header per shard, constructed once and handed to CasShards; each shard's
@@ -899,8 +904,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         InputStream input = null;
         try {
           // Capture the FIS so the wrap can't leak it: if compressorInputStream's ctor
-          // throws (e.g. zstd initialization), Files.newInputStream's FD would dangle until GC.
-          InputStream fis = Files.newInputStream(getPath(digest, key));
+          // throws (e.g. zstd initialization), the opened file would stay open.
+          InputStream fis = fileStreams.newInputStream(getPath(digest, key));
           try {
             // Skip uncompressed bytes before wrapping: the compressor's skip consumes
             // compressed output. Keep both operations inside the same cleanup handler.
@@ -988,7 +993,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
 
   /**
    * Drive an entry whose file is unexpectedly absent through the same eviction state machine the
-   * evictor uses. Used by {@link #newLocalInput} when {@code Files.newInputStream} throws {@link
+   * evictor uses. Used by {@link #newLocalInput} when opening the file throws {@link
    * NoSuchFileException} on an entry whose existsDeadline has expired. The caller must hold no
    * refcount on {@code e}.
    */
@@ -1126,6 +1131,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       }
       blobObserver.onError(e);
       return;
+    } catch (RuntimeException e) {
+      CasFileStreams.closeSuppressing(in, e);
+      throw e;
     }
     final class ReadOnReadyHandler implements Runnable {
       private boolean wasReady = false;
@@ -1146,6 +1154,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
               log.log(Level.SEVERE, "error closing input stream on error", ioEx);
             }
             blobObserver.onError(e);
+          } catch (RuntimeException e) {
+            CasFileStreams.closeSuppressing(in, e);
+            throw e;
           }
         }
       }
@@ -3190,20 +3201,32 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     HashingOutputStream hashOut;
     if (!isReset && Files.exists(writePath)) {
       committedSize = Files.size(writePath);
-      try (InputStream in = Files.newInputStream(writePath)) {
-        // TODO this might not be completely safe - best to maybe avoid opening the
-        // file for write before we're ready to write to it, could do it with a lazy
-        // open
-        SkipOutputStream skipStream =
-            new SkipOutputStream(Files.newOutputStream(writePath, APPEND), committedSize);
-        hashOut = digestUtil.newHashingOutputStream(skipStream);
-        ByteStreams.copy(in, hashOut);
-        in.close();
-        checkState(skipStream.isSkipped());
+      // TODO this might not be completely safe - best to maybe avoid opening the
+      // file for write before we're ready to write to it, could do it with a lazy
+      // open
+      OutputStream resumeOut = fileStreams.newResumeOutputStream(writePath, committedSize);
+      try {
+        try (InputStream in = fileStreams.newInputStream(writePath)) {
+          SkipOutputStream skipStream = new SkipOutputStream(resumeOut, committedSize);
+          hashOut = digestUtil.newHashingOutputStream(skipStream);
+          ByteStreams.copy(in, hashOut);
+          checkState(skipStream.isSkipped());
+        }
+      } catch (IOException | RuntimeException e) {
+        // Until this branch returns, nothing else owns resumeOut.
+        CasFileStreams.closeSuppressing(resumeOut, e);
+        throw e;
       }
     } else {
       committedSize = 0;
-      hashOut = digestUtil.newHashingOutputStream(Files.newOutputStream(writePath, CREATE));
+      OutputStream createOut = fileStreams.newOutputStream(writePath);
+      try {
+        hashOut = digestUtil.newHashingOutputStream(createOut);
+      } catch (RuntimeException e) {
+        // Until this branch returns, nothing else owns createOut.
+        CasFileStreams.closeSuppressing(createOut, e);
+        throw e;
+      }
     }
     Supplier<String> hashSupplier = () -> hashOut.hash().toString();
     CountingOutputStream countingOut = new CountingOutputStream(committedSize, hashOut);
@@ -3383,7 +3406,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         }
 
         HashingOutputStream existingHashOut = digestUtil.newHashingOutputStream(nullOutputStream());
-        try (InputStream in = Files.newInputStream(canonicalPath)) {
+        try (InputStream in = fileStreams.newInputStream(canonicalPath)) {
           ByteStreams.copy(in, existingHashOut);
         }
 
@@ -3722,7 +3745,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     // safeStorageRemoval unlinks the file right after this function returns.
     ListenableFuture<Long> future =
         WritesHelper.streamIntoWriteFuture(
-            () -> Files.newInputStream(getPath(digest, key)), write, digest, 1, MINUTES);
+            () -> fileStreams.newInputStream(getPath(digest, key)), write, digest, 1, MINUTES);
     if (future.isDone()) {
       try {
         future.get();
