@@ -35,6 +35,9 @@ public class Server {
   private boolean runFailsafeOperation = true;
   private boolean runOperationQueuer = true;
   private int operationTransformThreads = 24;
+  private int operationTransformMaxInFlight = 256;
+  private int operationTransformTreeFetchParallelism = 16;
+  private int operationTransformMaxConcurrentDirectoryFetches = 512;
   private boolean ensureOutputsPresent = true;
   private boolean mergeExecutions = true;
   private int maxRequeueAttempts = 3;

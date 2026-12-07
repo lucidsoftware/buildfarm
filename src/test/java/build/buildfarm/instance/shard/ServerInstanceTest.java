@@ -61,6 +61,7 @@ import build.bazel.remote.execution.v2.ExecutionPolicy;
 import build.bazel.remote.execution.v2.OutputFile;
 import build.bazel.remote.execution.v2.RequestMetadata;
 import build.bazel.remote.execution.v2.ResultsCachePolicy;
+import build.bazel.remote.execution.v2.SymlinkNode;
 import build.bazel.remote.execution.v2.ToolDetails;
 import build.buildfarm.actioncache.ActionCache;
 import build.buildfarm.actioncache.ShardActionCache;
@@ -102,6 +103,7 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
+import io.prometheus.client.CollectorRegistry;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -650,6 +652,98 @@ public class ServerInstanceTest {
             .build();
     assertResponse(executeResponse);
     verify(poller, atLeastOnce()).pause();
+  }
+
+  @SuppressWarnings("unchecked")
+  @Test
+  public void queueFetchesEachDirectoryOfMultiLevelInputTreeOnce() throws Exception {
+    // root -> {a, b}, and a and b both contain c: the tree holds each directory once.
+    Directory c =
+        Directory.newBuilder()
+            .addSymlinks(
+                SymlinkNode.newBuilder()
+                    .setName("link")
+                    .setTarget("target"))
+            .build();
+    ByteString cContent = c.toByteString();
+    build.buildfarm.v1test.Digest cDigest = DIGEST_UTIL.compute(cContent);
+    provideBlob(cDigest, cContent);
+    Directory a =
+        Directory.newBuilder()
+            .addDirectories(
+                DirectoryNode.newBuilder()
+                    .setName("c-in-a")
+                    .setDigest(DigestUtil.toDigest(cDigest)))
+            .build();
+    ByteString aContent = a.toByteString();
+    build.buildfarm.v1test.Digest aDigest = DIGEST_UTIL.compute(aContent);
+    provideBlob(aDigest, aContent);
+    Directory b =
+        Directory.newBuilder()
+            .addDirectories(
+                DirectoryNode.newBuilder()
+                    .setName("c-in-b")
+                    .setDigest(DigestUtil.toDigest(cDigest)))
+            .build();
+    ByteString bContent = b.toByteString();
+    build.buildfarm.v1test.Digest bDigest = DIGEST_UTIL.compute(bContent);
+    provideBlob(bDigest, bContent);
+    Directory inputRoot =
+        Directory.newBuilder()
+            .addDirectories(
+                DirectoryNode.newBuilder().setName("a").setDigest(DigestUtil.toDigest(aDigest)))
+            .addDirectories(
+                DirectoryNode.newBuilder().setName("b").setDigest(DigestUtil.toDigest(bDigest)))
+            .build();
+    ByteString inputRootContent = inputRoot.toByteString();
+    build.buildfarm.v1test.Digest inputRootDigest = DIGEST_UTIL.compute(inputRootContent);
+    provideBlob(inputRootDigest, inputRootContent);
+    Action action = createAction(true, true, inputRootDigest, SIMPLE_COMMAND);
+    build.buildfarm.v1test.Digest actionDigest = DIGEST_UTIL.compute(action);
+
+    when(mockWorkerInstance.findMissingBlobs(
+            any(Iterable.class), eq(actionDigest.getDigestFunction()), any(RequestMetadata.class)))
+        .thenReturn(immediateFuture(ImmutableList.of()));
+    doAnswer(answer((digest, uuid) -> new NullWrite()))
+        .when(mockWorkerInstance)
+        .getBlobWrite(
+            any(Compressor.Value.class),
+            any(build.buildfarm.v1test.Digest.class),
+            any(UUID.class),
+            any(RequestMetadata.class));
+    when(mockBackplane.propertiesEligibleForQueue(anyList())).thenReturn(true);
+    when(mockBackplane.canQueue()).thenReturn(true);
+
+    ExecuteEntry executeEntry =
+        ExecuteEntry.newBuilder()
+            .setOperationName("multi-level-input-tree-operation")
+            .setActionDigest(actionDigest)
+            .setSkipCacheLookup(true)
+            .build();
+    Poller poller = mock(Poller.class);
+    double directoriesBefore = treeDirectoriesSum();
+    double permitWaitsBefore =
+        sampleOrZero("operation_transform_directory_fetch_wait_seconds_count");
+
+    instance.queue(executeEntry, poller, DEFAULT_TIMEOUT).get(QUEUE_TEST_TIMEOUT_SECONDS, SECONDS);
+
+    verify(mockBackplane, times(1)).queue(any(QueueEntry.class), any(Operation.class));
+    assertThat(treeDirectoriesSum() - directoriesBefore).isEqualTo(4);
+    // Every directory fetch went through the server-wide fetch permits.
+    assertThat(
+            sampleOrZero("operation_transform_directory_fetch_wait_seconds_count")
+                - permitWaitsBefore)
+        .isEqualTo(4);
+    verify(poller, atLeastOnce()).pause();
+  }
+
+  private static double treeDirectoriesSum() {
+    return sampleOrZero("operation_transform_tree_directories_sum");
+  }
+
+  private static double sampleOrZero(String name) {
+    Double value = CollectorRegistry.defaultRegistry.getSampleValue(name);
+    return value == null ? 0 : value;
   }
 
   @Test
