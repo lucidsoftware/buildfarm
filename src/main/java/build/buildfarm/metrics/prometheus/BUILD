@@ -4,6 +4,7 @@ java_library(
     name = "prometheus",
     srcs = [
         "PrometheusPublisher.java",
+        "ThreadGroupCpuCollector.java",
     ],
     plugins = ["//src/main/java/build/buildfarm/common:lombok"],
     visibility = ["//visibility:public"],

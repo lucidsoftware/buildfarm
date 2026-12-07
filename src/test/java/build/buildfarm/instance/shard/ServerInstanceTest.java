@@ -724,6 +724,8 @@ public class ServerInstanceTest {
     double directoriesBefore = treeDirectoriesSum();
     double permitWaitsBefore =
         sampleOrZero("operation_transform_directory_fetch_wait_seconds_count");
+    double transformReadsBefore = workerRpcs("read", "transform");
+    double directoryMissesBefore = directoryCacheLookups("miss");
 
     instance.queue(executeEntry, poller, DEFAULT_TIMEOUT).get(QUEUE_TEST_TIMEOUT_SECONDS, SECONDS);
 
@@ -734,7 +736,45 @@ public class ServerInstanceTest {
             sampleOrZero("operation_transform_directory_fetch_wait_seconds_count")
                 - permitWaitsBefore)
         .isEqualTo(4);
+    // The directories missed the cache, and their reads from workers count as the transform's.
+    assertThat(directoryCacheLookups("miss") - directoryMissesBefore).isEqualTo(4);
+    assertThat(workerRpcs("read", "transform") - transformReadsBefore).isAtLeast(4);
     verify(poller, atLeastOnce()).pause();
+
+    // The same tree again is read from the directory cache on the transform's own thread: no
+    // directory fetches, so no fetch permits and no reads from workers.
+    double permitWaitsBeforeCached =
+        sampleOrZero("operation_transform_directory_fetch_wait_seconds_count");
+    double directoryHitsBefore = directoryCacheLookups("hit");
+    double transformReadsBeforeCached = workerRpcs("read", "transform");
+    double directoriesBeforeCached = treeDirectoriesSum();
+    ExecuteEntry cachedTreeEntry =
+        executeEntry.toBuilder().setOperationName("multi-level-input-tree-cached").build();
+    instance
+        .queue(cachedTreeEntry, mock(Poller.class), DEFAULT_TIMEOUT)
+        .get(QUEUE_TEST_TIMEOUT_SECONDS, SECONDS);
+    verify(mockBackplane, times(2)).queue(any(QueueEntry.class), any(Operation.class));
+    assertThat(treeDirectoriesSum() - directoriesBeforeCached).isEqualTo(4);
+    assertThat(directoryCacheLookups("hit") - directoryHitsBefore).isEqualTo(4);
+    assertThat(
+            sampleOrZero("operation_transform_directory_fetch_wait_seconds_count")
+                - permitWaitsBeforeCached)
+        .isEqualTo(0);
+    assertThat(workerRpcs("read", "transform") - transformReadsBeforeCached).isEqualTo(0);
+  }
+
+  private static double workerRpcs(String method, String source) {
+    Double value =
+        CollectorRegistry.defaultRegistry.getSampleValue(
+            "worker_rpcs_total", new String[] {"method", "source"}, new String[] {method, source});
+    return value == null ? 0 : value;
+  }
+
+  private static double directoryCacheLookups(String result) {
+    Double value =
+        CollectorRegistry.defaultRegistry.getSampleValue(
+            "directory_cache_lookups_total", new String[] {"result"}, new String[] {result});
+    return value == null ? 0 : value;
   }
 
   private static double treeDirectoriesSum() {

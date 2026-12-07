@@ -27,6 +27,7 @@ public class PrometheusPublisher {
     try {
       if (port > 0) {
         DefaultExports.initialize();
+        new ThreadGroupCpuCollector().register();
         server = new HTTPServer(port);
         log.info("Started Prometheus HTTP Server on port " + port);
       } else {

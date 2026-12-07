@@ -22,6 +22,7 @@ import static java.lang.String.format;
 import build.bazel.remote.execution.v2.RequestMetadata;
 import build.buildfarm.backplane.Backplane;
 import build.buildfarm.common.DigestUtil;
+import build.buildfarm.common.grpc.RequestSource;
 import build.buildfarm.common.grpc.Retrier;
 import build.buildfarm.instance.Instance;
 import build.buildfarm.v1test.Digest;
@@ -175,6 +176,8 @@ public final class Util {
       Instance instance,
       FutureCallback<Boolean> foundCallback,
       RequestMetadata requestMetadata) {
+    WorkerRpcMetrics.record(
+        WorkerRpcMetrics.FIND_MISSING_BLOBS, RequestSource.CORRECT_MISSING_BLOB);
     ListenableFuture<Iterable<build.bazel.remote.execution.v2.Digest>> missingBlobsFuture =
         instance.findMissingBlobs(
             ImmutableList.of(DigestUtil.toDigest(digest)),

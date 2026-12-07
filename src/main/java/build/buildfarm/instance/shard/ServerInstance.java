@@ -88,6 +88,7 @@ import build.buildfarm.common.Write;
 import build.buildfarm.common.WritesHelper;
 import build.buildfarm.common.config.BuildfarmConfigs;
 import build.buildfarm.common.function.CountingConsumer;
+import build.buildfarm.common.grpc.RequestSource;
 import build.buildfarm.common.grpc.UniformDelegateServerCallStreamObserver;
 import build.buildfarm.common.redis.RedisHashtags;
 import build.buildfarm.instance.Instance;
@@ -231,6 +232,37 @@ public class ServerInstance extends NodeInstance {
           .help(
               "Time an input tree directory fetch waited for one of the server-wide fetch"
                   + " permits.")
+          .register();
+  // Temporary diagnostics for server load: FindMissingBlobs by source and mode, and directory cache
+  // effectiveness for transforms.
+  private static final Counter findMissingBlobsRequests =
+      Counter.build()
+          .name("find_missing_blobs_requests")
+          .labelNames("source", "mode")
+          .help(
+              "FindMissingBlobs requests this server handled, by what triggered them and how they"
+                  + " were answered (each_worker or backplane).")
+          .register();
+  private static final Histogram findMissingBlobsDigests =
+      Histogram.build()
+          .name("find_missing_blobs_digests")
+          .labelNames("source")
+          .buckets(1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000)
+          .help("Non-empty digests per FindMissingBlobs request, by what triggered it.")
+          .register();
+  private static final Histogram findMissingBlobsSeconds =
+      Histogram.build()
+          .name("find_missing_blobs_seconds")
+          .labelNames("source", "mode")
+          .buckets(
+              0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30)
+          .help("Time to answer a FindMissingBlobs request, by what triggered it and mode.")
+          .register();
+  private static final Counter directoryCacheLookups =
+      Counter.build()
+          .name("directory_cache_lookups")
+          .labelNames("result")
+          .help("Directory cache lookups by result: hit, or miss (fetched from a worker).")
           .register();
   private static final Histogram operationQueuerWaitSeconds =
       Histogram.build()
@@ -940,10 +972,13 @@ public class ServerInstance extends NodeInstance {
     Iterable<Digest> missingOrPopulated;
     try {
       missingOrPopulated =
-          findMissingBlobs(
-                  ImmutableList.of(DigestUtil.toDigest(digest)),
-                  digest.getDigestFunction(),
-                  requestMetadata)
+          RequestSource.get(
+                  RequestSource.CONTAINS_BLOB,
+                  () ->
+                      findMissingBlobs(
+                          ImmutableList.of(DigestUtil.toDigest(digest)),
+                          digest.getDigestFunction(),
+                          requestMetadata))
               .get();
     } catch (ExecutionException e) {
       throwIfUnchecked(e.getCause());
@@ -985,11 +1020,23 @@ public class ServerInstance extends NodeInstance {
       return immediateFuture(ImmutableList.of());
     }
 
-    if (configs.getServer().isFindMissingBlobsViaBackplane()) {
-      return findMissingBlobsViaBackplane(nonEmptyDigests, digestFunction, requestMetadata);
-    }
-
-    return findMissingBlobsQueryingEachWorker(nonEmptyDigests, digestFunction, requestMetadata);
+    String source = RequestSource.current();
+    boolean viaBackplane = configs.getServer().isFindMissingBlobsViaBackplane();
+    String mode = viaBackplane ? "backplane" : "each_worker";
+    findMissingBlobsRequests.labels(source, mode).inc();
+    findMissingBlobsDigests.labels(source).observe(Iterables.size(nonEmptyDigests));
+    long startNanos = System.nanoTime();
+    ListenableFuture<Iterable<Digest>> missing =
+        viaBackplane
+            ? findMissingBlobsViaBackplane(nonEmptyDigests, digestFunction, requestMetadata)
+            : findMissingBlobsQueryingEachWorker(nonEmptyDigests, digestFunction, requestMetadata);
+    missing.addListener(
+        () ->
+            findMissingBlobsSeconds
+                .labels(source, mode)
+                .observe((System.nanoTime() - startNanos) / 1e9),
+        directExecutor());
+    return missing;
   }
 
   class FindMissingResponseEntry {
@@ -1165,8 +1212,10 @@ public class ServerInstance extends NodeInstance {
                     workerAndDigestMap.computeIfAbsent(worker, w -> new HashSet<>()).add(digest)));
 
     workerAndDigestMap.forEach(
-        (worker, digests) ->
-            workerStub(worker).findMissingBlobs(digests, digestFunction, requestMetadata));
+        (worker, digests) -> {
+          WorkerRpcMetrics.record(WorkerRpcMetrics.FIND_MISSING_BLOBS, RequestSource.LEASE_EXTEND);
+          workerStub(worker).findMissingBlobs(digests, digestFunction, requestMetadata);
+        });
 
     try {
       backplane.updateDigestsExpiry(
@@ -1192,6 +1241,7 @@ public class ServerInstance extends NodeInstance {
       SettableFuture<Iterable<Digest>> missingDigestsFuture,
       RequestMetadata requestMetadata) {
     String worker = workers.removeFirst();
+    WorkerRpcMetrics.record(WorkerRpcMetrics.FIND_MISSING_BLOBS);
     ListenableFuture<Iterable<Digest>> workerMissingBlobsFuture =
         workerStub(worker).findMissingBlobs(blobDigests, digestFunction, requestMetadata);
 
@@ -1285,6 +1335,7 @@ public class ServerInstance extends NodeInstance {
       ServerCallStreamObserver<ByteString> blobObserver,
       RequestMetadata requestMetadata) {
     String worker = workers.removeFirst();
+    WorkerRpcMetrics.record(WorkerRpcMetrics.READ);
     workerStub(worker)
         .getBlob(
             compressor,
@@ -1793,8 +1844,10 @@ public class ServerInstance extends NodeInstance {
       return immediateFuture(Directory.getDefaultInstance());
     }
 
+    boolean[] missed = {false};
     BiFunction<build.buildfarm.v1test.Digest, Executor, CompletableFuture<Directory>> getCallback =
         (digest, executor) -> {
+          missed[0] = true;
           log.log(
               Level.FINER,
               format(
@@ -1808,7 +1861,9 @@ public class ServerInstance extends NodeInstance {
           return toCompletableFuture(fetcher.get());
         };
 
-    return toListenableFuture(directoryCache.get(directoryBlobDigest, getCallback));
+    CompletableFuture<Directory> directory = directoryCache.get(directoryBlobDigest, getCallback);
+    directoryCacheLookups.labels(missed[0] ? "miss" : "hit").inc();
+    return toListenableFuture(directory);
   }
 
   @Override
@@ -2778,7 +2833,7 @@ public class ServerInstance extends NodeInstance {
   public ListenableFuture<Void> queue(ExecuteEntry executeEntry, Poller poller, Duration timeout) {
     SettableFuture<Void> queueFuture = SettableFuture.create();
     Runnable transform =
-        Context.current()
+        RequestSource.with(RequestSource.TRANSFORM)
             .wrap(
                 () -> {
                   try {
@@ -3001,11 +3056,13 @@ public class ServerInstance extends NodeInstance {
   }
 
   /**
-   * Fetches an input tree breadth first. The directories of each level are fetched concurrently,
-   * up to operationTransformTreeFetchParallelism at a time, each on its own virtual thread, so a
-   * tree costs about one round trip per level rather than one per directory. Every fetch also
-   * holds one of operationTransformMaxConcurrentDirectoryFetches permits shared by all transforms
-   * on this server. Missing directories are left out of the tree, for validation to report.
+   * Fetches an input tree breadth first. Directories already in the directory cache are read on
+   * the calling thread: nearly all of a large tree is usually cached, and a thread per cached
+   * directory costs more in scheduling than the lookup itself. The rest of each level is fetched
+   * concurrently, up to operationTransformTreeFetchParallelism at a time, each on its own virtual
+   * thread holding one of operationTransformMaxConcurrentDirectoryFetches permits shared by all
+   * transforms on this server, so a tree costs about one round trip per level rather than one per
+   * directory. Missing directories are left out of the tree, for validation to report.
    */
   private Tree fetchInputTree(
       String reason, build.buildfarm.v1test.Digest inputRoot, RequestMetadata requestMetadata)
@@ -3021,7 +3078,19 @@ public class ServerInstance extends NodeInstance {
     int directories = 0;
     while (!level.isEmpty()) {
       List<Digest> nextLevel = new ArrayList<>();
-      for (List<Digest> batch : Lists.partition(level, parallelism)) {
+      List<Digest> misses = new ArrayList<>();
+      for (Digest digest : level) {
+        build.buildfarm.v1test.Digest directoryDigest =
+            DigestUtil.fromDigest(digest, digestFunction);
+        Future<Directory> cached = cachedDirectory(directoryDigest);
+        if (cached == null) {
+          misses.add(digest);
+        } else {
+          // Done, or being fetched for another transform: wait here without a thread of our own.
+          directories += addTreeDirectory(tree, digest, await(cached), seen, nextLevel);
+        }
+      }
+      for (List<Digest> batch : Lists.partition(misses, parallelism)) {
         List<ListenableFuture<Directory>> fetches = new ArrayList<>(batch.size());
         for (Digest digest : batch) {
           build.buildfarm.v1test.Digest directoryDigest =
@@ -3032,25 +3101,52 @@ public class ServerInstance extends NodeInstance {
                   ctx.wrap(() -> fetchDirectory(reason, directoryDigest, requestMetadata))));
         }
         for (int i = 0; i < batch.size(); i++) {
-          Directory directory = await(fetches.get(i));
-          if (directory == null) {
-            continue;
-          }
-          Digest digest = batch.get(i);
-          tree.putDirectories(digest.getHash(), directory);
-          directories++;
-          for (DirectoryNode childNode : directory.getDirectoriesList()) {
-            Digest child = childNode.getDigest();
-            if (seen.add(child)) {
-              nextLevel.add(child);
-            }
-          }
+          directories +=
+              addTreeDirectory(tree, batch.get(i), await(fetches.get(i)), seen, nextLevel);
         }
       }
       level = nextLevel;
     }
     operationTransformTreeDirectories.observe(directories);
     return tree.build();
+  }
+
+  /**
+   * The directory if the directory cache has it or is already fetching it, as expectDirectory would
+   * return it, or null when it would have to be fetched.
+   */
+  private @Nullable Future<Directory> cachedDirectory(build.buildfarm.v1test.Digest digest) {
+    if (digest.getSize() == 0) {
+      return immediateFuture(Directory.getDefaultInstance());
+    }
+    CompletableFuture<Directory> cached = directoryCache.getIfPresent(digest);
+    if (cached != null) {
+      directoryCacheLookups.labels("hit").inc();
+    }
+    return cached;
+  }
+
+  /**
+   * Adds a fetched directory to the tree and its unseen subdirectories to the next level. Returns
+   * the number of directories added: 0 for a missing (null) directory, otherwise 1.
+   */
+  private static int addTreeDirectory(
+      Tree.Builder tree,
+      Digest digest,
+      @Nullable Directory directory,
+      Set<Digest> seen,
+      List<Digest> nextLevel) {
+    if (directory == null) {
+      return 0;
+    }
+    tree.putDirectories(digest.getHash(), directory);
+    for (DirectoryNode childNode : directory.getDirectoriesList()) {
+      Digest child = childNode.getDigest();
+      if (seen.add(child)) {
+        nextLevel.add(child);
+      }
+    }
+    return 1;
   }
 
   /** Fetches one input tree directory while holding a server-wide directory fetch permit. */

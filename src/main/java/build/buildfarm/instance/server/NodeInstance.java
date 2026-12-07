@@ -79,6 +79,7 @@ import build.buildfarm.common.TreeIterator.DirectoryEntry;
 import build.buildfarm.common.Write;
 import build.buildfarm.common.WritesHelper;
 import build.buildfarm.common.config.BuildfarmConfigs;
+import build.buildfarm.common.grpc.RequestSource;
 import build.buildfarm.common.function.IOSupplier;
 import build.buildfarm.common.net.URL;
 import build.buildfarm.common.resources.BlobInformation;
@@ -316,7 +317,10 @@ public abstract class NodeInstance extends InstanceBase {
     }
     return transformAsync(
         digestsCompleteFuture,
-        v -> findMissingBlobs(digests.build(), digestFunction, requestMetadata),
+        v ->
+            RequestSource.get(
+                RequestSource.ENSURE_OUTPUTS,
+                () -> findMissingBlobs(digests.build(), digestFunction, requestMetadata)),
         contextExecutor);
   }
 
@@ -1467,7 +1471,9 @@ public abstract class NodeInstance extends InstanceBase {
       throws StatusException, InterruptedException {
     ListenableFuture<Void> result =
         transform(
-            findMissingBlobs(inputDigests, digestFunction, requestMetadata),
+            RequestSource.get(
+                RequestSource.VALIDATE_INPUTS,
+                () -> findMissingBlobs(inputDigests, digestFunction, requestMetadata)),
             (missingBlobDigests) -> {
               preconditionFailure.addAllViolations(
                   StreamSupport.stream(missingBlobDigests.spliterator(), false)
