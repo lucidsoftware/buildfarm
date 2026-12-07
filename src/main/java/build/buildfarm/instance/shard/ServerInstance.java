@@ -200,6 +200,38 @@ public class ServerInstance extends NodeInstance {
       Counter.build().name("merged_executions").help("Merged executions.").register();
   private static final Gauge preQueueSize =
       Gauge.build().name("pre_queue_size").help("Pre queue size.").register();
+  // Metrics about the operation queuer (prequeue -> queue transform)
+  private static final Gauge transformTokensInUse =
+      Gauge.build()
+          .name("transform_tokens_in_use")
+          .help("Prequeue transforms in flight on this server, each holding a transform token.")
+          .register();
+  private static final Gauge transformTokensCapacity =
+      Gauge.build()
+          .name("transform_tokens_capacity")
+          .help("Maximum prequeue transforms in flight on this server.")
+          .register();
+  private static final Histogram operationQueuerWaitSeconds =
+      Histogram.build()
+          .name("operation_queuer_wait_seconds")
+          .labelNames("phase")
+          .buckets(
+              0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5,
+              10, 30, 60)
+          .help(
+              "Time the operation queuer thread spent waiting per iteration: for a free transform"
+                  + " token (token), for the queue to accept work (can_queue), and to pop the"
+                  + " prequeue (deprequeue).")
+          .register();
+  private static final Histogram operationTransformSeconds =
+      Histogram.build()
+          .name("operation_transform_seconds")
+          .labelNames("result")
+          .buckets(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300)
+          .help(
+              "Time from popping an operation off the prequeue until its transform finished and"
+                  + " it was queued (result=success) or failed (result=failure).")
+          .register();
   private static final Counter casHitCounter =
       Counter.build()
           .name("cas_hit")
@@ -540,6 +572,14 @@ public class ServerInstance extends NodeInstance {
 
     if (runOperationQueuer) {
       transformPollerExecutor = newFixedThreadPool(TRANSFORM_TOKENS);
+      transformTokensCapacity.set(TRANSFORM_TOKENS);
+      transformTokensInUse.setChild(
+          new Gauge.Child() {
+            @Override
+            public double get() {
+              return transformTokensQueue.size();
+            }
+          });
 
       operationQueuer =
           new Thread(
@@ -549,8 +589,14 @@ public class ServerInstance extends NodeInstance {
                 ListenableFuture<Void> iterate() throws IOException, InterruptedException {
                   ensureCanQueue(stopwatch); // wait for transition to canQueue state
                   long canQueueUSecs = stopwatch.elapsed(MICROSECONDS);
+                  operationQueuerWaitSeconds.labels("can_queue").observe(canQueueUSecs / 1e6);
                   stopwatch.stop();
+                  long deprequeueStartNanos = System.nanoTime();
                   ExecuteEntry executeEntry = backplane.deprequeueOperation();
+                  long transformStartNanos = System.nanoTime();
+                  operationQueuerWaitSeconds
+                      .labels("deprequeue")
+                      .observe((transformStartNanos - deprequeueStartNanos) / 1e9);
                   stopwatch.start();
                   if (executeEntry == null) {
                     log.log(Level.SEVERE, "OperationQueuer: Got null from deprequeue...");
@@ -612,12 +658,17 @@ public class ServerInstance extends NodeInstance {
                         new FutureCallback<>() {
                           @Override
                           public void onSuccess(Void result) {
+                            operationTransformSeconds
+                                .labels("success")
+                                .observe((System.nanoTime() - transformStartNanos) / 1e9);
                             log.log(Level.FINER, "successfully queued " + operationName);
-                            // nothing
                           }
 
                           @Override
                           public void onFailure(Throwable t) {
+                            operationTransformSeconds
+                                .labels("failure")
+                                .observe((System.nanoTime() - transformStartNanos) / 1e9);
                             queueFailureCounter.inc();
                             log.log(Level.SEVERE, "error queueing " + operationName, t);
                           }
@@ -644,7 +695,11 @@ public class ServerInstance extends NodeInstance {
                 public void run() {
                   log.log(Level.FINER, "OperationQueuer: Running");
                   try {
+                    long tokenWaitStartNanos = System.nanoTime();
                     while (transformTokensQueue.offer(new Object(), 5, MINUTES)) {
+                      operationQueuerWaitSeconds
+                          .labels("token")
+                          .observe((System.nanoTime() - tokenWaitStartNanos) / 1e9);
                       stopwatch.start();
                       try {
                         iterate()
@@ -665,6 +720,7 @@ public class ServerInstance extends NodeInstance {
                         // problems interacting with backplane
                       } finally {
                         stopwatch.reset();
+                        tokenWaitStartNanos = System.nanoTime();
                       }
                     }
                     log.severe("OperationQueuer: Transform lease token timed out");

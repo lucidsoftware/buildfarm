@@ -77,8 +77,10 @@ public class BuildfarmExecutors {
     checkArgument(nThreads > 0, "operationTransformThreads must be positive, got %s", nThreads);
     String threadNameFormat = "transform-service-pool-%d";
     ExecutorService pool =
-        Executors.newFixedThreadPool(
-            nThreads, new ThreadFactoryBuilder().setNameFormat(threadNameFormat).build());
+        new InstrumentedThreadPoolExecutor(
+            "transform-service",
+            nThreads,
+            new ThreadFactoryBuilder().setNameFormat(threadNameFormat).build());
     return listeningDecorator(pool);
   }
 
