@@ -274,6 +274,12 @@ public class InputFetcher implements Runnable {
       }
       // populate the inputFetch complete to know how long it took before error
       executedAction.setInputFetchCompletedTimestamp(Timestamps.now());
+      synchronized (executionContext.workerExecutedMetadata) {
+        if (executionContext.workerExecutedMetadata.getFetchedBytes() > 0) {
+          executedAction.addAuxiliaryMetadata(
+              Any.pack(executionContext.workerExecutedMetadata.build()));
+        }
+      }
       failOperation(executedAction.build(), status.build());
       return 0;
     }

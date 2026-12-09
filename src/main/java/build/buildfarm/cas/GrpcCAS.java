@@ -63,6 +63,7 @@ import java.io.InputStream;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 import org.jspecify.annotations.Nullable;
@@ -226,6 +227,12 @@ public class GrpcCAS implements ContentAddressableStorage {
   public InputStream newInput(Compressor.Value compressor, Digest digest, long offset)
       throws IOException {
     return newStreamInput(readResourceName(compressor, digest), offset);
+  }
+
+  @Override
+  public InputStream newInputForMaterialization(
+      Digest digest, long offset, UnaryOperator<InputStream> wrapRemoteInput) throws IOException {
+    return wrapRemoteInput.apply(newInput(Compressor.Value.IDENTITY, digest, offset));
   }
 
   @Override

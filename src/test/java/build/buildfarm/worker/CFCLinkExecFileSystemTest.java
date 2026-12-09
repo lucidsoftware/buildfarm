@@ -17,6 +17,8 @@ package build.buildfarm.worker;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -138,16 +140,16 @@ public class CFCLinkExecFileSystemTest {
     Files.write(fileEntryPath, data);
     CASFileCache cfc = mock(CASFileCache.class);
     ExecutorService fetchService = newDirectExecutorService();
-    when(cfc.put(fileDigest, true, fetchService))
+    when(cfc.put(eq(fileDigest), eq(true), eq(fetchService), any()))
         .thenReturn(
             immediateFuture(new PathResult(root.resolve("cfc-entry-file"), /* isMissed= */ false)));
     // should not be called, but supply a dir if we do so that we see the unexpected behavior below
     // in the symlink creation
-    when(cfc.putDirectory(inputDigest, directoriesIndex, fetchService))
+    when(cfc.putDirectory(eq(inputDigest), eq(directoriesIndex), eq(fetchService), any()))
         .thenReturn(
             immediateFuture(
                 new PathResult(root.resolve("cfc-entry-input"), /* isMissed= */ false)));
-    when(cfc.putDirectory(subDigest, directoriesIndex, fetchService))
+    when(cfc.putDirectory(eq(subDigest), eq(directoriesIndex), eq(fetchService), any()))
         .thenReturn(
             immediateFuture(new PathResult(root.resolve("cfc-entry-sub"), /* isMissed= */ false)));
     CFCLinkExecFileSystem efs =
@@ -178,7 +180,7 @@ public class CFCLinkExecFileSystemTest {
     assertThat(Files.isDirectory(execDir.resolve("path"))).isTrue();
     assertThat(Files.isDirectory(execDir.resolve("path/to"))).isTrue();
     // mock completionism
-    verify(cfc, times(1)).put(fileDigest, true, fetchService);
+    verify(cfc, times(1)).put(eq(fileDigest), eq(true), eq(fetchService), any());
     verifyNoMoreInteractions(cfc);
   }
 
@@ -258,14 +260,14 @@ public class CFCLinkExecFileSystemTest {
     Files.write(bfEntry, new byte[] {'b'});
     CASFileCache cfc = mock(CASFileCache.class);
     ExecutorService fetchService = newDirectExecutorService();
-    when(cfc.put(aFileDigest, false, fetchService))
+    when(cfc.put(eq(aFileDigest), eq(false), eq(fetchService), any()))
         .thenReturn(immediateFuture(new PathResult(afEntry, /* isMissed= */ false)));
-    when(cfc.put(bFileDigest, false, fetchService))
+    when(cfc.put(eq(bFileDigest), eq(false), eq(fetchService), any()))
         .thenReturn(immediateFuture(new PathResult(bfEntry, /* isMissed= */ false)));
-    when(cfc.putDirectory(aDigest, directoriesIndex, fetchService))
+    when(cfc.putDirectory(eq(aDigest), eq(directoriesIndex), eq(fetchService), any()))
         .thenReturn(
             immediateFuture(new PathResult(root.resolve("cfc-entry-a"), /* isMissed= */ false)));
-    when(cfc.putDirectory(bDigest, directoriesIndex, fetchService))
+    when(cfc.putDirectory(eq(bDigest), eq(directoriesIndex), eq(fetchService), any()))
         .thenReturn(
             immediateFuture(new PathResult(root.resolve("cfc-entry-b"), /* isMissed= */ false)));
     CFCLinkExecFileSystem efs =
@@ -292,7 +294,7 @@ public class CFCLinkExecFileSystemTest {
 
     // "a" matched the linked-directories pattern; it should have been linked via
     // putDirectory. If the constructor double-advance bug skipped "a", this fails.
-    verify(cfc, times(1)).putDirectory(aDigest, directoriesIndex, fetchService);
+    verify(cfc, times(1)).putDirectory(eq(aDigest), eq(directoriesIndex), eq(fetchService), any());
   }
 
   @Test

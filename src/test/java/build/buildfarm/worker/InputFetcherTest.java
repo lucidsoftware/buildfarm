@@ -25,6 +25,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 
 import build.bazel.remote.execution.v2.Command;
 import build.bazel.remote.execution.v2.Directory;
+import build.bazel.remote.execution.v2.ExecuteOperationMetadata;
 import build.bazel.remote.execution.v2.ExecuteResponse;
 import build.buildfarm.cas.cfc.PutDirectoryException;
 import build.buildfarm.common.Claim;
@@ -99,6 +100,7 @@ public class InputFetcherTest {
               UserPrincipal owner,
               WorkerExecutedMetadata.Builder workerExecutedMetadata)
               throws IOException {
+            workerExecutedMetadata.setFetchedBytes(5);
             Path root = Path.of(operationName);
             throw new ExecDirException(
                 root,
@@ -125,6 +127,15 @@ public class InputFetcherTest {
     inputFetcher.fetchPolled(/* stopwatch= */ null);
     Operation failedOperation = checkNotNull(failedOperationRef.get());
     verify(error, times(1)).put(any(ExecutionContext.class));
+    assertThat(
+            failedOperation
+                .getMetadata()
+                .unpack(ExecuteOperationMetadata.class)
+                .getPartialExecutionMetadata()
+                .getAuxiliaryMetadata(0)
+                .unpack(WorkerExecutedMetadata.class)
+                .getFetchedBytes())
+        .isEqualTo(5);
     ExecuteResponse executeResponse = failedOperation.getResponse().unpack(ExecuteResponse.class);
     Status status = executeResponse.getStatus();
     assertThat(status.getCode()).isEqualTo(Code.FAILED_PRECONDITION.getNumber());

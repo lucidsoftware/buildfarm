@@ -63,6 +63,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 import java.util.logging.Level;
 import javax.annotation.concurrent.GuardedBy;
 import lombok.extern.java.Log;
@@ -537,7 +538,8 @@ public class LegacyDirectoryCFC extends CASFileCache {
   public ListenableFuture<PathResult> putDirectory(
       Digest digest,
       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
-      ExecutorService service) {
+      ExecutorService service,
+      LongConsumer onFetchedBytes) {
     // Claim lock.
     // Claim the directory path so no other threads try to create/delete it.
     Path path = getDirectoryPath(digest);
@@ -554,7 +556,7 @@ public class LegacyDirectoryCFC extends CASFileCache {
     // Now that a lock has been claimed, we can proceed to create the directory.
     ListenableFuture<PathResult> putFuture;
     try {
-      putFuture = putDirectorySynchronized(path, digest, directoriesIndex, service);
+      putFuture = putDirectorySynchronized(path, digest, directoriesIndex, service, onFetchedBytes);
     } catch (IOException e) {
       putFuture = immediateFailedFuture(e);
     }
@@ -619,7 +621,8 @@ public class LegacyDirectoryCFC extends CASFileCache {
       Path path,
       Digest digest,
       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesByDigest,
-      ExecutorService service)
+      ExecutorService service,
+      LongConsumer onFetchedBytes)
       throws IOException {
     log.finer(format("directory %s has been locked", path.getFileName()));
     ListenableFuture<Void> expireFuture;
@@ -696,7 +699,8 @@ public class LegacyDirectoryCFC extends CASFileCache {
                     }
                   },
                   putFuturesBuilder,
-                  service);
+                  service,
+                  onFetchedBytes);
               ImmutableList<ListenableFuture<Path>> putFutures = putFuturesBuilder.build();
 
               // is this better suited for whenAllComplete?

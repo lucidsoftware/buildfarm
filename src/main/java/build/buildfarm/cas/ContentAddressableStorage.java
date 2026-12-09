@@ -28,9 +28,12 @@ import com.google.protobuf.ByteString;
 import com.google.rpc.Code;
 import com.google.rpc.Status;
 import io.grpc.stub.ServerCallStreamObserver;
+import java.io.IOException;
+import java.io.InputStream;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.UnaryOperator;
 import lombok.Getter;
 import net.jcip.annotations.ThreadSafe;
 import org.jspecify.annotations.Nullable;
@@ -83,6 +86,12 @@ public interface ContentAddressableStorage extends InputStreamFactory {
   Iterable<build.bazel.remote.execution.v2.Digest> findMissingBlobs(
       Iterable<build.bazel.remote.execution.v2.Digest> digests, DigestFunction.Value digestFunction)
       throws InterruptedException;
+
+  /** Opens an identity stream and applies the supplied wrapper at the remote source, if used. */
+  default InputStream newInputForMaterialization(
+      Digest digest, long offset, UnaryOperator<InputStream> wrapRemoteInput) throws IOException {
+    return newInput(Compressor.Value.IDENTITY, digest, offset);
+  }
 
   /** Retrieve a value from the CAS. */
   Blob get(Digest digest);
