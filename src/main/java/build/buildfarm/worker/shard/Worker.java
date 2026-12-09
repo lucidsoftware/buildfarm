@@ -186,7 +186,7 @@ public final class Worker extends LoggingMain {
   private final Counter fetchedBytesTotal =
       Counter.build()
           .name("fetched_bytes_total")
-          .help("Total number of bytes fetched for executions.")
+          .help("Uncompressed bytes of input blobs successfully fetched from remote CAS by CFC.")
           .register();
   private final Counter createdLinkedDirectoriesTotal =
       Counter.build()

@@ -64,6 +64,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 import java.util.logging.Level;
 import lombok.extern.java.Log;
 import org.jspecify.annotations.Nullable;
@@ -215,14 +216,16 @@ public class DirectoryEntryCFC extends CASFileCache {
       Path path,
       Digest digest,
       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
-      ExecutorService service) {
+      ExecutorService service,
+      LongConsumer onFetchedBytes) {
     Context context = Context.current();
     String suffix = UUID.randomUUID().toString();
     Path filename = path.getFileName();
     String tmpFilename = filename + ".tmp." + suffix;
     Path tmpPath = path.resolveSibling(tmpFilename);
 
-    ListenableFuture<Long> fetched = fetch(tmpPath, digest, directoriesIndex, service);
+    ListenableFuture<Long> fetched =
+        fetch(tmpPath, digest, directoriesIndex, service, onFetchedBytes);
     ListenableFuture<Void> limited =
         transformAsync(
             fetched,
@@ -311,7 +314,8 @@ public class DirectoryEntryCFC extends CASFileCache {
       Path path,
       Digest digest,
       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
-      ExecutorService service) {
+      ExecutorService service,
+      LongConsumer onFetchedBytes) {
     ImmutableList.Builder<ListenableFuture<Path>> putFuturesBuilder = ImmutableList.builder();
     AtomicLong weight = new AtomicLong();
     try {
@@ -325,7 +329,8 @@ public class DirectoryEntryCFC extends CASFileCache {
                 weight.addAndGet(estimateSizeOnDisk(size, blockSize, /* isHardlink= */ false));
               },
               putFuturesBuilder,
-              service);
+              service,
+              onFetchedBytes);
       weight.addAndGet(dirOverhead);
     } catch (Exception e) {
       return immediateFailedFuture(e);
@@ -365,10 +370,12 @@ public class DirectoryEntryCFC extends CASFileCache {
         service);
   }
 
+  @Override
   public ListenableFuture<PathResult> putDirectory(
       Digest digest,
       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
-      ExecutorService service) {
+      ExecutorService service,
+      LongConsumer onFetchedBytes) {
     Path path = getDirectoryPath(digest);
     String key = path.getFileName().toString();
     try {
@@ -392,7 +399,9 @@ public class DirectoryEntryCFC extends CASFileCache {
                   return immediateFuture(false);
                 }
                 return transform(
-                    add(path, digest, directoriesIndex, service), result -> true, directExecutor());
+                    add(path, digest, directoriesIndex, service, onFetchedBytes),
+                    result -> true,
+                    directExecutor());
               });
     } catch (ExecutionException e) {
       return immediateFailedFuture(e);
@@ -412,7 +421,7 @@ public class DirectoryEntryCFC extends CASFileCache {
                   if (!referenceIfExists(key)) {
                     fetchers.asMap().remove(digest, pendingFetch);
                     return transform(
-                        putDirectory(digest, directoriesIndex, service),
+                        putDirectory(digest, directoriesIndex, service, onFetchedBytes),
                         PathResult::isMissed,
                         directExecutor());
                   }

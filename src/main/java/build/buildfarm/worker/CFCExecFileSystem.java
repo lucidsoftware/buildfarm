@@ -32,7 +32,6 @@ import build.bazel.remote.execution.v2.Compressor;
 import build.bazel.remote.execution.v2.Directory;
 import build.buildfarm.cas.ContentAddressableStorage;
 import build.buildfarm.cas.cfc.CASFileCache;
-import build.buildfarm.cas.cfc.CASFileCache.PathResult;
 import build.buildfarm.common.io.Directories;
 import build.buildfarm.common.io.Dirent;
 import build.buildfarm.v1test.Digest;
@@ -59,6 +58,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongConsumer;
 import java.util.logging.Level;
 import lombok.extern.java.Log;
 import org.jspecify.annotations.Nullable;
@@ -194,38 +194,37 @@ public class CFCExecFileSystem implements ExecFileSystem {
   }
 
   @SuppressWarnings("ConstantConditions")
-  private ListenableFuture<PathResult> put(Digest digest, Path path, boolean isExecutable) {
+  private ListenableFuture<Void> put(
+      Digest digest, Path path, boolean isExecutable, LongConsumer onFetchedBytes) {
     if (digest.getSize() == 0) {
       return listeningDecorator(fetchService)
           .submit(
               () -> {
                 Files.createFile(path);
                 // ignore executable
-                return new PathResult(path, false);
+                return null;
               });
     }
     String key = fileCache.getKey(digest, isExecutable);
     return transformAsync(
-        fileCache.put(digest, isExecutable, fetchService),
+        fileCache.put(digest, isExecutable, fetchService, onFetchedBytes),
         pathResult -> {
-          if (digest.getSize() != 0) {
-            try {
-              Files.copy(pathResult.path(), path);
-            } catch (IOException e) {
-              return immediateFailedFuture(e);
-            } finally {
-              fileCache.decrementReference(key);
-            }
+          try {
+            Files.copy(pathResult.path(), path);
+          } catch (IOException e) {
+            return immediateFailedFuture(e);
+          } finally {
+            fileCache.decrementReference(key);
           }
-          return immediateFuture(pathResult);
+          return immediateFuture(null);
         },
         fetchService);
   }
 
-  private ListenableFuture<PathResult> catchingPut(
-      Digest digest, Path root, Path path, boolean isExecutable) {
+  private ListenableFuture<Void> catchingPut(
+      Digest digest, Path root, Path path, boolean isExecutable, LongConsumer onFetchedBytes) {
     return catching(
-        put(digest, path, isExecutable),
+        put(digest, path, isExecutable, onFetchedBytes),
         e -> new ViolationException(digest, root.relativize(path), isExecutable, e));
   }
 
@@ -313,16 +312,7 @@ public class CFCExecFileSystem implements ExecFileSystem {
       } else if (attrs.isRegularFile()) {
         Digest digest = (Digest) attrs.fileKey();
         ExecFileAttributes fileAttrs = (ExecFileAttributes) attrs;
-        populate =
-            transform(
-                catchingPut(digest, root, file, fileAttrs.isExecutable()),
-                pathResult -> {
-                  if (pathResult.isMissed()) {
-                    fetchedBytes(digest.getSize());
-                  }
-                  return null;
-                },
-                directExecutor());
+        populate = catchingPut(digest, root, file, fileAttrs.isExecutable(), this::fetchedBytes);
       } else {
         populate = immediateFailedFuture(new IOException("unknown file type for " + file));
         terminate = true;

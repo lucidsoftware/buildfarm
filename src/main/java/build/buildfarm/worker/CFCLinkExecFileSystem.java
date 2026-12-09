@@ -26,7 +26,6 @@ import build.bazel.remote.execution.v2.Command;
 import build.bazel.remote.execution.v2.DigestFunction;
 import build.bazel.remote.execution.v2.Directory;
 import build.bazel.remote.execution.v2.DirectoryNode;
-import build.bazel.remote.execution.v2.FileNode;
 import build.buildfarm.cas.cfc.CASFileCache;
 import build.buildfarm.cas.cfc.CASFileCache.PathResult;
 import build.buildfarm.common.DigestUtil;
@@ -60,6 +59,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
 import lombok.extern.java.Log;
@@ -104,7 +104,11 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
 
   @SuppressWarnings("ConstantConditions")
   private ListenableFuture<Void> put(
-      Digest digest, Path path, boolean isExecutable, Consumer<String> onKey) {
+      Digest digest,
+      Path path,
+      boolean isExecutable,
+      Consumer<String> onKey,
+      LongConsumer onFetchedBytes) {
     if (digest.getSize() == 0) {
       return listeningDecorator(fetchService)
           .submit(
@@ -116,7 +120,7 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
     }
     String key = fileCache.getKey(digest, isExecutable);
     return transformAsync(
-        fileCache.put(digest, isExecutable, fetchService),
+        fileCache.put(digest, isExecutable, fetchService, onFetchedBytes),
         pathResult -> {
           checkNotNull(key);
           // we saw null entries in the built immutable list without synchronization
@@ -134,9 +138,14 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
   }
 
   private ListenableFuture<Void> catchingPut(
-      Digest digest, Path root, Path path, boolean isExecutable, Consumer<String> onKey) {
+      Digest digest,
+      Path root,
+      Path path,
+      boolean isExecutable,
+      Consumer<String> onKey,
+      LongConsumer onFetchedBytes) {
     return catching(
-        put(digest, path, isExecutable, onKey),
+        put(digest, path, isExecutable, onKey, onFetchedBytes),
         e -> new ViolationException(digest, root.relativize(path), isExecutable, e));
   }
 
@@ -144,9 +153,10 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
   private ListenableFuture<PathResult> linkDirectory(
       Path execPath,
       Digest digest,
-      Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex) {
+      Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
+      LongConsumer onFetchedBytes) {
     return transformAsync(
-        fileCache.putDirectory(digest, directoriesIndex, fetchService),
+        fileCache.putDirectory(digest, directoriesIndex, fetchService, onFetchedBytes),
         pathResult -> {
           Path path = pathResult.path();
           if (pathResult.isMissed()) {
@@ -315,22 +325,6 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
       return inputDirectories;
     }
 
-    private long sumDirectorySize(build.bazel.remote.execution.v2.Digest root) {
-      long size = 0;
-      List<build.bazel.remote.execution.v2.Digest> digests = new ArrayList<>();
-      digests.add(root);
-      while (!digests.isEmpty()) {
-        Directory directory = index.get(digests.removeFirst());
-        for (FileNode fileNode : directory.getFilesList()) {
-          size += fileNode.getDigest().getSizeBytes();
-        }
-        Iterables.addAll(
-            digests,
-            Iterables.transform(directory.getDirectoriesList(), dirNode -> dirNode.getDigest()));
-      }
-      return size;
-    }
-
     @Override
     public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs)
         throws IOException {
@@ -346,15 +340,16 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
       if (outputDirectory == null && linkedDirectories.contains(dir)) {
         Digest digest = (Digest) attrs.fileKey();
         build.bazel.remote.execution.v2.Digest reapiDigest = DigestUtil.toDigest(digest);
-        workerExecutedMetadata.addLinkedInputDirectories(root.relativize(dir).toString());
+        synchronized (workerExecutedMetadata) {
+          workerExecutedMetadata.addLinkedInputDirectories(root.relativize(dir).toString());
+        }
         futures.add(
             transform(
-                linkDirectory(dir, digest, index),
+                linkDirectory(dir, digest, index, this::fetchedBytes),
                 pathResult -> {
                   inputDirectories.add(reapiDigest);
                   if (pathResult.isMissed()) {
                     workerEventObserver.onCreatedLinkedDirectory();
-                    fetchedBytes(sumDirectorySize(reapiDigest));
                   }
                   return null;
                 },
@@ -387,7 +382,9 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
         Digest digest = (Digest) attrs.fileKey();
         ExecFileAttributes fileAttrs = (ExecFileAttributes) attrs;
         // mild risk here with inputFiles missing a key that was referenced...
-        populate = catchingPut(digest, root, file, fileAttrs.isExecutable(), inputFiles::add);
+        populate =
+            catchingPut(
+                digest, root, file, fileAttrs.isExecutable(), inputFiles::add, this::fetchedBytes);
       } else {
         populate = immediateFailedFuture(new IOException("unknown file type for " + file));
         terminate = true;

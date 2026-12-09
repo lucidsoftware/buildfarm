@@ -107,6 +107,8 @@ class DirectoryEntryCFCTest {
         .thenReturn(new NullWrite());
     when(delegate.newInput(any(Compressor.Value.class), any(Digest.class), any(Long.class)))
         .thenThrow(new NoSuchFileException("null sink delegate"));
+    when(delegate.newInputForMaterialization(any(Digest.class), any(Long.class), any()))
+        .thenCallRealMethod();
     doAnswer(
             (Answer<Iterable<Digest>>)
                 invocation -> {

@@ -789,6 +789,10 @@ message Digest {
 }
 
 message WorkerExecutedMetadata {
+  // Uncompressed input blob bytes read from remote CAS and successfully materialized by CFC.
+  // Resumed reads count bytes retained across retries. A blob that fails to materialize adds
+  // zero; other blobs completed for the same action still count. A shared fetch is charged
+  // only to the action that performs it. Local cache reads and directory assembly add zero.
   int64 fetched_bytes = 1;
 
   repeated string linked_input_directories = 2;
