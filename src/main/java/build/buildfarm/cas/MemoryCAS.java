@@ -47,6 +47,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 import javax.annotation.concurrent.GuardedBy;
 import lombok.extern.java.Log;
@@ -137,6 +138,20 @@ public class MemoryCAS implements ContentAddressableStorage {
     InputStream in = blob.getData().newInput();
     in.skip(offset);
     return in;
+  }
+
+  @Override
+  public InputStream newInputForMaterialization(
+      Digest digest, long offset, UnaryOperator<InputStream> wrapRemoteInput) throws IOException {
+    checkArgument(offset >= 0 && offset <= digest.getSize());
+    Entry entry = getEntry(digest);
+    if (entry == null) {
+      if (delegate != null) {
+        return delegate.newInputForMaterialization(digest, offset, wrapRemoteInput);
+      }
+      throw new NoSuchFileException(DigestUtil.toString(digest));
+    }
+    return entry.value.getData().substring((int) offset).newInput();
   }
 
   @Override

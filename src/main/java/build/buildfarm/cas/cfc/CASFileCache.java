@@ -72,6 +72,7 @@ import build.buildfarm.v1test.BlobWriteKey;
 import build.buildfarm.v1test.Digest;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
+import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
@@ -95,6 +96,8 @@ import io.prometheus.client.Counter;
 import io.prometheus.client.Gauge;
 import io.prometheus.client.Histogram;
 import java.io.BufferedReader;
+import java.io.EOFException;
+import java.io.FilterInputStream;
 import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -132,11 +135,14 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 import java.util.stream.Stream;
 import javax.annotation.concurrent.GuardedBy;
@@ -147,6 +153,8 @@ import org.jspecify.annotations.Nullable;
 @Log
 public abstract class CASFileCache implements ContentAddressableStorage {
   // Prometheus metrics
+  private static final LongConsumer IGNORE_FETCHED_BYTES = bytes -> {};
+
   private static final Counter expiredKeyCounter =
       Counter.build().name("expired_key").help("Number of key expirations.").register();
   private static final Gauge casSizeMetric =
@@ -215,6 +223,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
   @Nullable private final ContentAddressableStorage delegate;
   private final boolean delegateSkipLoad;
   private final InputStreamFactory inputStreamFactory;
+  private final InputStreamFactory remoteInputStreamFactory;
+  // Separate from storage insertion locks, which are also taken by eviction and CAS writes.
+  private final Cache<Digest, Lock> blobFetchLocks = CacheBuilder.newBuilder().weakValues().build();
   private final LoadingCache<String, Lock> keyLocks =
       CacheBuilder.newBuilder()
           .expireAfterAccess(
@@ -510,6 +521,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     this.onExpire = onExpire;
     this.delegate = delegate;
     this.delegateSkipLoad = delegateSkipLoad;
+    this.remoteInputStreamFactory = externalInputStreamFactory;
     this.inputStreamFactory =
         new EmptyInputStreamFactory(
             new FailoverInputStreamFactory(this::newTransparentInput, externalInputStreamFactory));
@@ -2644,7 +2656,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       Path path,
       FileContent onFileContent,
       ImmutableList.Builder<ListenableFuture<Path>> putFutures,
-      ExecutorService service) {
+      ExecutorService service,
+      LongConsumer onFetchedBytes) {
     for (FileNode fileNode : files) {
       boolean isExecutable = fileNode.getIsExecutable();
       Path filePath = path.resolve(fileNode.getName());
@@ -2653,7 +2666,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
         Digest digest = DigestUtil.fromDigest(fileNode.getDigest(), digestFunction);
         putFuture =
             transformAsync(
-                put(digest, isExecutable, service),
+                put(digest, isExecutable, service, onFetchedBytes),
                 cacheFilePath -> {
                   try {
                     onFileContent.call(
@@ -2747,7 +2760,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
       FileContent onFileContent,
       ImmutableList.Builder<ListenableFuture<Path>> putFutures,
-      ExecutorService service)
+      ExecutorService service,
+      LongConsumer onFetchedBytes)
       throws IOException, InterruptedException {
     long directoryOverhead = 0;
     Stack<Map.Entry<Path, Directory>> stack = new Stack<>();
@@ -2770,7 +2784,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
           path,
           onFileContent,
           putFutures,
-          service);
+          service,
+          onFetchedBytes);
       for (DirectoryNode directoryNode : directory.getDirectoriesList()) {
         Path subPath = path.resolve(directoryNode.getName());
         stack.push(
@@ -2841,32 +2856,63 @@ public abstract class CASFileCache implements ContentAddressableStorage {
 
   public record PathResult(Path path, boolean isMissed) {}
 
+  public ListenableFuture<PathResult> putDirectory(
+      Digest digest,
+      Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
+      ExecutorService service) {
+    return putDirectory(digest, directoriesIndex, service, IGNORE_FETCHED_BYTES);
+  }
+
   public abstract ListenableFuture<PathResult> putDirectory(
       Digest digest,
       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
-      ExecutorService service);
+      ExecutorService service,
+      LongConsumer onFetchedBytes);
 
   @VisibleForTesting
   public PathResult put(Digest digest, boolean isExecutable)
       throws IOException, InterruptedException {
     checkState(digest.getSize() > 0, "file entries may not be empty");
 
-    return putAndCopy(digest, isExecutable);
+    return putAndCopy(digest, isExecutable, IGNORE_FETCHED_BYTES);
   }
 
   // This can result in deadlock if called with a direct executor. I'm unsure how to guard
   // against it, until we can get to using a current-download future
   public ListenableFuture<PathResult> put(Digest digest, boolean isExecutable, Executor executor) {
+    return put(digest, isExecutable, executor, IGNORE_FETCHED_BYTES);
+  }
+
+  public ListenableFuture<PathResult> put(
+      Digest digest, boolean isExecutable, Executor executor, LongConsumer onFetchedBytes) {
     checkState(digest.getSize() > 0, "file entries may not be empty");
 
     return transformAsync(
         immediateFuture(null),
-        (result) -> immediateFuture(putAndCopy(digest, isExecutable)),
+        (result) -> immediateFuture(putAndCopy(digest, isExecutable, onFetchedBytes)),
         executor);
   }
 
+  private PathResult putAndCopy(Digest digest, boolean isExecutable, LongConsumer onFetchedBytes)
+      throws IOException, InterruptedException {
+    Lock lock;
+    try {
+      // A different executable key can be populated from the first completed copy.
+      lock = blobFetchLocks.get(digest, ReentrantLock::new);
+    } catch (ExecutionException e) {
+      throw new IllegalStateException(e.getCause());
+    }
+    lock.lockInterruptibly();
+    try {
+      return materializeBlob(digest, isExecutable, onFetchedBytes);
+    } finally {
+      lock.unlock();
+    }
+  }
+
   @SuppressWarnings("ThrowFromFinallyBlock")
-  PathResult putAndCopy(Digest digest, boolean isExecutable)
+  private PathResult materializeBlob(
+      Digest digest, boolean isExecutable, LongConsumer onFetchedBytes)
       throws IOException, InterruptedException {
     String key = getKey(digest, isExecutable);
     boolean downloadComplete = false;
@@ -2881,8 +2927,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
             () -> invalidateWrite(digest),
             /* isReset= */ true);
     if (out != null) {
+      RemoteInputBytes remoteBytes = new RemoteInputBytes();
       try {
-        copyExternalInput(digest, out);
+        copyExternalInput(digest, out, remoteBytes::wrap);
         downloadComplete = true;
       } finally {
         try {
@@ -2911,14 +2958,97 @@ public abstract class CASFileCache implements ContentAddressableStorage {
           throw e;
         }
       }
+      long bytes = remoteBytes.count.sum();
+      if (bytes != 0) {
+        onFetchedBytes.accept(bytes);
+      }
     }
     return new PathResult(getPath(digest, key), downloadComplete);
   }
 
-  private void copyExternalInputProgressive(Digest digest, CancellableOutputStream out)
-      throws IOException, InterruptedException {
-    try (InputStream in = newExternalInput(Compressor.Value.IDENTITY, digest, out.getWritten())) {
-      ByteStreams.copy(in, out);
+  private static final class RemoteInputBytes {
+    private final LongAdder count = new LongAdder();
+
+    InputStream wrap(InputStream input) {
+      return new FilterInputStream(input) {
+        @Override
+        public int read() throws IOException {
+          int value = in.read();
+          if (value != -1) {
+            count.increment();
+          }
+          return value;
+        }
+
+        @Override
+        public int read(byte[] bytes, int offset, int length) throws IOException {
+          int read = in.read(bytes, offset, length);
+          if (read > 0) {
+            count.add(read);
+          }
+          return read;
+        }
+      };
+    }
+  }
+
+  @Override
+  public InputStream newInputForMaterialization(
+      Digest digest, long offset, UnaryOperator<InputStream> wrapRemoteInput) throws IOException {
+    try {
+      return newLocalInput(Compressor.Value.IDENTITY, digest, offset);
+    } catch (NoSuchFileException e) {
+      if (delegate == null) {
+        throw e;
+      }
+    }
+    if (digest.getSize() > maxEntrySizeInBytes || offset != 0) {
+      // On a resumed read, avoid fetching the prefix again to populate this tier.
+      return delegate.newInputForMaterialization(digest, offset, wrapRemoteInput);
+    }
+    Write write =
+        getWrite(
+            Compressor.Value.IDENTITY,
+            digest,
+            UUID.randomUUID(),
+            RequestMetadata.getDefaultInstance());
+    return new ReadThroughInputStream(
+        delegate.newInputForMaterialization(digest, 0, wrapRemoteInput),
+        localOffset -> openLocalOrDelegateInput(digest, localOffset, wrapRemoteInput),
+        digest.getSize(),
+        offset,
+        write);
+  }
+
+  private void copyExternalInputProgressive(
+      Digest digest, CancellableOutputStream out, UnaryOperator<InputStream> wrapRemoteInput)
+      throws IOException {
+    try (InputStream in = openMaterializationInput(digest, out.getWritten(), wrapRemoteInput)) {
+      if (ByteStreams.copy(in, out) == 0) {
+        throw new EOFException("Incomplete input blob " + DigestUtil.toString(digest));
+      }
+    }
+  }
+
+  private InputStream openMaterializationInput(
+      Digest digest, long offset, UnaryOperator<InputStream> wrapRemoteInput) throws IOException {
+    try {
+      return openLocalOrDelegateInput(digest, offset, wrapRemoteInput);
+    } catch (NoSuchFileException e) {
+      return wrapRemoteInput.apply(
+          remoteInputStreamFactory.newInput(Compressor.Value.IDENTITY, digest, offset));
+    }
+  }
+
+  private InputStream openLocalOrDelegateInput(
+      Digest digest, long offset, UnaryOperator<InputStream> wrapRemoteInput) throws IOException {
+    try {
+      return newLocalInput(Compressor.Value.IDENTITY, digest, offset);
+    } catch (NoSuchFileException e) {
+      if (delegate == null) {
+        throw e;
+      }
+      return delegate.newInputForMaterialization(digest, offset, wrapRemoteInput);
     }
   }
 
@@ -2933,7 +3063,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
     return e;
   }
 
-  private void copyExternalInput(Digest digest, CancellableOutputStream out)
+  private void copyExternalInput(
+      Digest digest, CancellableOutputStream out, UnaryOperator<InputStream> wrapRemoteInput)
       throws IOException, InterruptedException {
     Retrier retrier = new Retrier(Backoff.sequential(5), Retrier.DEFAULT_IS_RETRIABLE);
     log.log(Level.FINER, format("downloading %s", DigestUtil.toString(digest)));
@@ -2942,7 +3073,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
           () -> {
             while (out.getWritten() < digest.getSize()) {
               try {
-                copyExternalInputProgressive(digest, out);
+                copyExternalInputProgressive(digest, out, wrapRemoteInput);
               } catch (IOException e) {
                 throw extractStatusException(e);
               }
