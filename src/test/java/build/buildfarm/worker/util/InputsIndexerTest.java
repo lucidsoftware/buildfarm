@@ -172,6 +172,30 @@ public class InputsIndexerTest {
             Path.of("../pkg/tool.js"));
   }
 
+  @Test
+  public void indexesRelativeRequestSymlinks() {
+    Tree.Builder tree = Tree.newBuilder();
+    Directory root =
+        Directory.newBuilder()
+            .addFiles(makeFileNode("request.txt", "request", NodeProperties.getDefaultInstance()))
+            .addSymlinks(symlink("alias", "request.txt"))
+            .addSymlinks(symlink("chain", "alias"))
+            .addSymlinks(symlink("dangling", "missing.txt"))
+            .addSymlinks(symlink("absolute", "/request.txt"))
+            .addSymlinks(symlink("outside", "../exec/request.txt"))
+            .addSymlinks(symlink("empty", ""))
+            .build();
+    tree.setRootDigest(addDirToTree(tree, "root", root));
+
+    InputsIndexer index = new InputsIndexer(tree.build(), Path.of("/exec"));
+    assertThat(index.getToolSymlinks()).isEmpty();
+    assertThat(index.getInputSymlinks())
+        .containsExactly(
+            Path.of("alias"), Path.of("request.txt"),
+            Path.of("chain"), Path.of("alias"),
+            Path.of("dangling"), Path.of("missing.txt"));
+  }
+
   private static SymlinkNode symlink(String name, String target) {
     return SymlinkNode.newBuilder().setName(name).setTarget(target).build();
   }
