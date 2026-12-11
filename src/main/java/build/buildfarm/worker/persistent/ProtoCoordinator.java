@@ -490,10 +490,9 @@ public class ProtoCoordinator extends WorkCoordinator<RequestCtx, ResponseCtx, C
           timeoutScheduler.schedule(
               task, Durations.toMillis(request.timeout), TimeUnit.MILLISECONDS);
 
-      // Symlinking should hypothetically be faster+leaner than copying inputs, but it's buggy.
       long inputSetupStarted = PersistentWorkerMetrics.startTimer();
       try {
-        copyNontoolInputs(request.workerInputs, worker.getExecRoot());
+        stageNontoolInputs(request.workerInputs, worker.getExecRoot());
       } finally {
         PersistentWorkerMetrics.observePhase(
             PersistentWorkerMetrics.PHASE_INPUT_SETUP, inputSetupStarted);
@@ -571,7 +570,7 @@ public class ProtoCoordinator extends WorkCoordinator<RequestCtx, ResponseCtx, C
     return new IOException("Failed during postWorkCleanup", e);
   }
 
-  private void copyNontoolInputs(WorkerInputs workerInputs, Path workerExecRoot)
+  private void stageNontoolInputs(WorkerInputs workerInputs, Path workerExecRoot)
       throws IOException {
     long copiedFiles = 0;
     long copiedBytes = 0;
@@ -582,6 +581,9 @@ public class ProtoCoordinator extends WorkCoordinator<RequestCtx, ResponseCtx, C
         copiedFiles++;
         copiedBytes += workerInputs.sizeFor(opPath);
       }
+    }
+    for (var symlink : workerInputs.requestSymlinks.entrySet()) {
+      FileAccessUtils.stageRequestSymlink(workerExecRoot, symlink.getKey(), symlink.getValue());
     }
     PersistentWorkerMetrics.recordInputs(
         PersistentWorkerMetrics.METHOD_COPY, copiedFiles, copiedBytes);
@@ -627,6 +629,9 @@ public class ProtoCoordinator extends WorkCoordinator<RequestCtx, ResponseCtx, C
 
   private void cleanUpNontoolInputs(WorkerInputs workerInputs, Path workerExecRoot)
       throws IOException {
+    for (Path symlink : workerInputs.requestSymlinks.keySet()) {
+      FileAccessUtils.removeRequestSymlink(workerExecRoot, symlink);
+    }
     for (Path opPath : workerInputs.allInputs.keySet()) {
       if (!workerInputs.allToolInputs.contains(opPath)) {
         workerInputs.deleteInputFileIfExists(workerExecRoot, opPath);

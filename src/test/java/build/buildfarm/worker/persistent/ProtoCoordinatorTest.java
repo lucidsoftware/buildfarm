@@ -25,6 +25,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import build.bazel.remote.execution.v2.Command;
+import build.bazel.remote.execution.v2.SymlinkNode;
 import build.buildfarm.v1test.Tree;
 import build.buildfarm.worker.util.WorkerTestUtils;
 import build.buildfarm.worker.util.WorkerTestUtils.TreeFile;
@@ -379,6 +380,7 @@ public class ProtoCoordinatorTest {
     assertThat(Files.exists(opRoot.resolve("output_dir/file1.txt"))).isTrue();
     assertThat(Files.exists(opRoot.resolve("output_dir/subdir/file2.txt"))).isTrue();
   }
+
   /**
    * Create a request that is NOT in pendingReqs in order to cause a null to be encountered in the
    * handler's run() function
@@ -463,7 +465,7 @@ public class ProtoCoordinatorTest {
     Files.createDirectory(opRoot);
 
     // Create a worker inputs with a non-tool input that doesn't exist on disk.
-    // copyNontoolInputs will try to copy it and throw an IOException.
+    // Staging inputs will try to copy it and throw an IOException.
     Path nonExistentInput = opRoot.resolve("non_existent_input");
     Input input = Input.newBuilder().setPath("non_existent_input").build();
     WorkerInputs workerInputs =
@@ -491,6 +493,105 @@ public class ProtoCoordinatorTest {
     // requests
     assertThat(protoCoordinator.hasPendingRequest(request)).isFalse();
   }
+
+  @Test
+  public void requestSymlinksAreStagedAndRemovedOnWorkerReuse() throws Exception {
+    Path fsRoot = jimFsRoot();
+    Path opRoot = fsRoot.resolve("opRoot_symlinks");
+    Files.createDirectories(opRoot.resolve("request/pkg"));
+    Files.writeString(opRoot.resolve("request/pkg/index.d.ts"), "request types");
+    Path workerExecRoot = fsRoot.resolve("workerExecRoot_symlinks");
+    Files.createDirectories(workerExecRoot.resolve("compiler"));
+    Files.createDirectories(workerExecRoot.resolve("package/leftover/nested"));
+    Path toolLink = workerExecRoot.resolve("compiler-link");
+    Files.createSymbolicLink(toolLink, fsRoot.getFileSystem().getPath("compiler"));
+
+    Tree tree =
+        WorkerTestUtils.makeTree(
+            opRoot.toString(),
+            ImmutableList.of(
+                new TreeFile("request/pkg/index.d.ts", "request types"),
+                new TreeFile("compiler/driver", "tool", true)));
+    String rootDigest = tree.getRootDigest().getHash();
+    tree =
+        tree.toBuilder()
+            .putDirectories(
+                rootDigest,
+                tree.getDirectoriesOrThrow(rootDigest).toBuilder()
+                    .addSymlinks(SymlinkNode.newBuilder().setName("alias").setTarget("package"))
+                    .addSymlinks(
+                        SymlinkNode.newBuilder().setName("compiler-link").setTarget("compiler"))
+                    .addSymlinks(
+                        SymlinkNode.newBuilder().setName("package").setTarget("request/pkg"))
+                    .build())
+            .build();
+
+    WorkFilesContext context =
+        WorkFilesContext.fromContext(opRoot, tree, Command.getDefaultInstance());
+    WorkerInputs inputs = WorkerInputs.from(context, ImmutableList.of());
+    ProtoCoordinator coordinator = newCoordinator();
+    PersistentWorker worker = mock(PersistentWorker.class);
+    when(worker.getExecRoot()).thenReturn(workerExecRoot);
+    when(worker.flushStdErr()).thenReturn("");
+    coordinator.lifecycle.register(worker);
+
+    for (int exitCode : List.of(1, 0)) {
+      RequestCtx request =
+          new RequestCtx(
+              WorkRequest.getDefaultInstance(),
+              context,
+              inputs,
+              Duration.newBuilder().setSeconds(10).build());
+      PersistentWorkerLifecycle.Lease lease = coordinator.lifecycle.lease(worker, "test");
+      coordinator.preWorkInit(null, request, worker, lease);
+
+      assertThat(Files.isSymbolicLink(workerExecRoot.resolve("package"))).isTrue();
+      assertThat(Files.readString(workerExecRoot.resolve("alias/index.d.ts")))
+          .isEqualTo("request types");
+
+      coordinator.postWorkCleanup(
+          WorkResponse.newBuilder().setExitCode(exitCode).build(), worker, request);
+      assertThat(Files.isSymbolicLink(workerExecRoot.resolve("alias"))).isFalse();
+      assertThat(Files.isSymbolicLink(workerExecRoot.resolve("package"))).isFalse();
+      assertThat(Files.isSymbolicLink(toolLink)).isTrue();
+      assertThat(coordinator.lifecycle.release(lease)).isTrue();
+    }
+  }
+
+  @Test
+  public void requestSymlinkStagePreservesUnexpectedDirectoryContents() throws Exception {
+    Path root = jimFsRoot();
+    Path existing = root.resolve("package/keep.txt");
+    Files.createDirectory(existing.getParent());
+    Files.writeString(existing, "keep");
+
+    assertThrows(
+        IOException.class,
+        () ->
+            FileAccessUtils.stageRequestSymlink(
+                root, root.relativize(existing.getParent()), root.relativize(existing)));
+
+    assertThat(Files.readString(existing)).isEqualTo("keep");
+  }
+
+  @Test
+  public void requestSymlinkCleanupDoesNotTraverseASymbolicParent() throws Exception {
+    Path root = jimFsRoot();
+    Path workerRoot = Files.createDirectory(root.resolve("worker"));
+    Path otherRoot = Files.createDirectory(root.resolve("other"));
+    Path otherLink = otherRoot.resolve("input");
+    Files.createSymbolicLink(otherLink, root.getFileSystem().getPath("target"));
+    Files.createSymbolicLink(workerRoot.resolve("parent"), otherRoot);
+
+    assertThrows(
+        IOException.class,
+        () ->
+            FileAccessUtils.removeRequestSymlink(
+                workerRoot, root.getFileSystem().getPath("parent/input")));
+
+    assertThat(Files.isSymbolicLink(otherLink)).isTrue();
+  }
+
   @Test
   public void postWorkCleanup_movesOutputsOnNonZeroExitCode() throws Exception {
     Path fsRoot = jimFsRoot();

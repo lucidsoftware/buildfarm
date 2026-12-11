@@ -98,10 +98,15 @@ public class InputsIndexer {
     return toolInputs;
   }
 
+  /** Returns the action's relative symlinks, keyed by input-root-relative paths. */
+  public ImmutableMap<Path, Path> getInputSymlinks() {
+    getAllFiles();
+    return symlinks;
+  }
+
   /** Returns relative links whose targets are staged with the persistent worker's tool files. */
   public ImmutableMap<Path, Path> getToolSymlinks() {
-    getAllFiles();
-    if (symlinks.isEmpty()) {
+    if (getInputSymlinks().isEmpty()) {
       return ImmutableMap.of();
     }
 
@@ -126,9 +131,6 @@ public class InputsIndexer {
   }
 
   private boolean isStagedToolTarget(Path root, Path link, Path target, Set<Path> toolTargets) {
-    if (target.isAbsolute() || target.toString().isEmpty()) {
-      return false;
-    }
     Path parent = root.resolve(link).getParent();
     Path resolved = parent.resolve(target).normalize();
     if (!toolTargets.contains(resolved)) {
@@ -186,11 +188,13 @@ public class InputsIndexer {
       ImmutableMap.Builder<Path, FileNode> acc,
       ImmutableMap.Builder<Path, Path> linkAccumulator) {
     directories.add(dirPath.normalize());
-    dir.getSymlinksList()
-        .forEach(
-            link ->
-                linkAccumulator.put(
-                    dirPath.resolve(link.getName()).normalize(), fs.getPath(link.getTarget())));
+    for (var link : dir.getSymlinksList()) {
+      Path path = dirPath.resolve(link.getName()).normalize();
+      Path target = fs.getPath(link.getTarget());
+      if (isRelativeInputSymlink(path, target)) {
+        linkAccumulator.put(path, target);
+      }
+    }
     dir.getFilesList()
         .forEach(
             fileNode -> {
@@ -207,6 +211,27 @@ public class InputsIndexer {
                     this.proxyDirs.get(dirNode.getDigest()),
                     acc,
                     linkAccumulator));
+  }
+
+  private boolean isRelativeInputSymlink(Path path, Path target) {
+    if (path.isAbsolute()
+        || path.toString().isEmpty()
+        || path.startsWith("..")
+        || target.isAbsolute()
+        || target.toString().isEmpty()) {
+      return false;
+    }
+
+    // The server validates the declared symlink graph. Also check lexical containment
+    // here before projecting the link from the action root into a reused worker root.
+    Path resolved = path.getParent() == null ? fs.getPath("") : path.getParent();
+    for (Path component : target) {
+      resolved = resolved.resolve(component).normalize();
+      if (resolved.startsWith("..")) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static boolean isToolInput(FileNode fileNode) {

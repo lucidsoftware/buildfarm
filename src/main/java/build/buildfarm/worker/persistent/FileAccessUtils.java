@@ -14,11 +14,13 @@
 
 package build.buildfarm.worker.persistent;
 
+import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 import static java.nio.file.StandardCopyOption.COPY_ATTRIBUTES;
 import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 
 import com.google.common.collect.ImmutableSet;
 import java.io.IOException;
+import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -30,10 +32,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 import lombok.extern.java.Log;
 
-/**
- * Utility for concurrent move/copy of files Can be extended in the future to (sym)linking if we
- * need performance
- */
+/** File operations for staging inputs and collecting persistent-worker outputs. */
 @Log
 public final class FileAccessUtils {
   // singleton class with only static methods
@@ -161,6 +160,62 @@ public final class FileAccessUtils {
             return FileVisitResult.CONTINUE;
           }
         });
+  }
+
+  static void stageRequestSymlink(Path root, Path path, Path target) throws IOException {
+    Path destination = requestSymlinkPath(root, path, true);
+    if (Files.isDirectory(destination, NOFOLLOW_LINKS)) {
+      // File cleanup leaves its parent directories behind. An empty directory tree
+      // can occupy this path if the previous request used a different input layout.
+      Files.walkFileTree(
+          destination,
+          new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs)
+                throws IOException {
+              throw new DirectoryNotEmptyException(destination.toString());
+            }
+
+            @Override
+            public FileVisitResult postVisitDirectory(Path dir, IOException error)
+                throws IOException {
+              if (error != null) {
+                throw error;
+              }
+              Files.delete(dir);
+              return FileVisitResult.CONTINUE;
+            }
+          });
+    }
+    Files.createSymbolicLink(destination, target);
+  }
+
+  static void removeRequestSymlink(Path root, Path path) throws IOException {
+    Path destination = requestSymlinkPath(root, path, false);
+    if (destination != null) {
+      Files.deleteIfExists(destination);
+    }
+  }
+
+  // Each parent is a directory in the Merkle tree. Do not follow a symbolic
+  // parent left by a worker when creating or removing a request input.
+  private static Path requestSymlinkPath(Path root, Path path, boolean createParents)
+      throws IOException {
+    Path parent = root;
+    for (int i = 0; i < path.getNameCount() - 1; i++) {
+      parent = parent.resolve(path.getName(i));
+      if (Files.isDirectory(parent, NOFOLLOW_LINKS)) {
+        continue;
+      }
+      if (!Files.notExists(parent, NOFOLLOW_LINKS)) {
+        throw new IOException("Expected a directory for request symlink: " + parent);
+      }
+      if (!createParents) {
+        return null;
+      }
+      Files.createDirectory(parent);
+    }
+    return parent.resolve(path.getFileName());
   }
 
   /**
