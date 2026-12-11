@@ -22,6 +22,7 @@ import build.bazel.remote.execution.v2.DirectoryNode;
 import build.bazel.remote.execution.v2.FileNode;
 import build.bazel.remote.execution.v2.NodeProperties;
 import build.bazel.remote.execution.v2.NodeProperty;
+import build.bazel.remote.execution.v2.SymlinkNode;
 import build.buildfarm.common.DigestUtil;
 import build.buildfarm.v1test.Digest;
 import build.buildfarm.v1test.Tree;
@@ -136,6 +137,43 @@ public class InputsIndexerTest {
     assertThat(indexer.getAllInputs()).isEqualTo(allInputs);
     assertThat(indexer.getAllInputs().size()).isEqualTo(3);
     assertThat(indexer.getToolInputs()).isEqualTo(toolInputs);
+  }
+
+  @Test
+  public void indexesLinksToStagedToolFilesAndDirectories() {
+    Tree.Builder tree = Tree.newBuilder();
+    FileNode tool =
+        makeFileNode(
+            "tool.js", "tool", makeNodeProperties(ImmutableMap.of(BAZEL_TOOL_INPUT_MARKER, "")));
+    Digest packageDigest = addDirToTree(tree, "pkg", Directory.newBuilder().addFiles(tool).build());
+    Directory links =
+        Directory.newBuilder()
+            .addSymlinks(symlink("pkg", "../pkg"))
+            .addSymlinks(symlink("tool", "../pkg/tool.js"))
+            .addSymlinks(symlink("ordinary", "../request.txt"))
+            .addSymlinks(symlink("absolute", "/pkg/tool.js"))
+            .addSymlinks(symlink("escape", "../../exec/pkg"))
+            .addSymlinks(symlink("throughLink", "pkg/../../pkg"))
+            .build();
+    Digest linksDigest = addDirToTree(tree, "links", links);
+    Directory root =
+        Directory.newBuilder()
+            .addDirectories(makeDirNode("pkg", DigestUtil.toDigest(packageDigest)))
+            .addDirectories(makeDirNode("links", DigestUtil.toDigest(linksDigest)))
+            .addFiles(makeFileNode("request.txt", "request", NodeProperties.getDefaultInstance()))
+            .build();
+    tree.setRootDigest(addDirToTree(tree, "root", root));
+
+    assertThat(new InputsIndexer(tree.build(), Path.of("/exec")).getToolSymlinks())
+        .containsExactly(
+            Path.of("links/pkg"),
+            Path.of("../pkg"),
+            Path.of("links/tool"),
+            Path.of("../pkg/tool.js"));
+  }
+
+  private static SymlinkNode symlink(String name, String target) {
+    return SymlinkNode.newBuilder().setName(name).setTarget(target).build();
   }
 
   Digest addDirToTree(Tree.Builder treeBuilder, String dirname, Directory dir) {

@@ -53,7 +53,7 @@ public class Keymaker {
             cancellable);
 
     SortedMap<Path, HashCode> hashedTools = workerFilesWithHashes(workerFiles);
-    HashCode combinedToolsHash = workerFilesCombinedHash(hashedTools);
+    HashCode combinedToolsHash = workerFilesCombinedHash(hashedTools, workerFiles.toolSymlinks);
 
     return new WorkerKey(
         workerInitCmd,
@@ -63,6 +63,7 @@ public class Keymaker {
         executionName,
         combinedToolsHash,
         hashedTools,
+        workerFiles.toolSymlinks,
         sandboxed,
         cancellable);
   }
@@ -97,13 +98,23 @@ public class Keymaker {
   }
 
   // Even though we hash the toolsRoot-resolved path, it doesn't exist yet.
-  private static HashCode workerFilesCombinedHash(SortedMap<Path, HashCode> hashedTools) {
+  private static HashCode workerFilesCombinedHash(
+      SortedMap<Path, HashCode> hashedTools, ImmutableMap<Path, Path> toolSymlinks) {
     Hasher hasher = Hashing.sha256().newHasher();
     hashedTools.forEach(
         (relPath, toolHash) -> {
           hasher.putString(relPath.toString(), StandardCharsets.UTF_8);
           hasher.putBytes(toolHash.asBytes());
         });
+    if (!toolSymlinks.isEmpty()) {
+      hasher.putInt(toolSymlinks.size());
+      ImmutableSortedMap.copyOf(toolSymlinks)
+          .forEach(
+              (path, target) -> {
+                hasher.putString(path.toString(), StandardCharsets.UTF_8).putByte((byte) 0);
+                hasher.putString(target.toString(), StandardCharsets.UTF_8).putByte((byte) 0);
+              });
+    }
     return hasher.hash();
   }
 }

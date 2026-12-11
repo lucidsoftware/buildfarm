@@ -449,6 +449,11 @@ public class ProtoCoordinator extends WorkCoordinator<RequestCtx, ResponseCtx, C
       copiedFiles++;
       copiedBytes += Files.size(toolInputPath);
     }
+    for (var link : key.getToolSymlinks().entrySet()) {
+      Path execRootPath = workerExecRoot.resolve(link.getKey());
+      Files.createDirectories(execRootPath.getParent());
+      Files.createSymbolicLink(execRootPath, link.getValue());
+    }
     PersistentWorkerMetrics.recordInputs(
         PersistentWorkerMetrics.METHOD_TOOL_COPY, copiedFiles, copiedBytes);
   }

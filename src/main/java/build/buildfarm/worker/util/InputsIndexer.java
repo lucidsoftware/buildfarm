@@ -25,7 +25,9 @@ import com.google.common.collect.ImmutableMap;
 import com.google.devtools.build.lib.worker.WorkerProtocol.Input;
 import java.nio.file.FileSystem;
 import java.nio.file.Path;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Organizes action Inputs into files, extracting their paths, and differentiates tool inputs (e.g.
@@ -45,6 +47,8 @@ public class InputsIndexer {
   final Path opRoot;
 
   ImmutableMap<Path, FileNode> files = null;
+  private final Set<Path> directories = new HashSet<>();
+  private ImmutableMap<Path, Path> symlinks;
   ImmutableMap<Path, Input> absPathInputs = null;
   ImmutableMap<Path, Long> inputSizes = null;
   ImmutableMap<Path, Input> toolInputs = null;
@@ -94,6 +98,54 @@ public class InputsIndexer {
     return toolInputs;
   }
 
+  /** Returns relative links whose targets are staged with the persistent worker's tool files. */
+  public ImmutableMap<Path, Path> getToolSymlinks() {
+    getAllFiles();
+    if (symlinks.isEmpty()) {
+      return ImmutableMap.of();
+    }
+
+    Path root = opRoot.toAbsolutePath().normalize();
+    Set<Path> toolTargets = new HashSet<>();
+    for (Path tool : getToolInputs().keySet()) {
+      for (Path path = tool.toAbsolutePath().normalize();
+          path.startsWith(root) && !path.equals(root) && toolTargets.add(path);
+          path = path.getParent()) {
+        // A directory is staged when it contains a tool file.
+      }
+    }
+
+    ImmutableMap.Builder<Path, Path> toolSymlinks = ImmutableMap.builder();
+    symlinks.forEach(
+        (link, target) -> {
+          if (isStagedToolTarget(root, link, target, toolTargets)) {
+            toolSymlinks.put(link, target);
+          }
+        });
+    return toolSymlinks.build();
+  }
+
+  private boolean isStagedToolTarget(Path root, Path link, Path target, Set<Path> toolTargets) {
+    if (target.isAbsolute() || target.toString().isEmpty()) {
+      return false;
+    }
+    Path parent = root.resolve(link).getParent();
+    Path resolved = parent.resolve(target).normalize();
+    if (!toolTargets.contains(resolved)) {
+      return false;
+    }
+
+    // Check intermediate components before resolving "..", so a link never traverses
+    // another symlink on the way to a tool file or directory.
+    for (int i = 0; i < target.getNameCount() - 1; i++) {
+      parent = parent.resolve(target.getName(i)).normalize();
+      if (!parent.startsWith(root) || !directories.contains(root.relativize(parent))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /** Returns input sizes from the already-loaded Merkle tree without filesystem metadata calls. */
   public ImmutableMap<Path, Long> getInputSizes() {
     if (inputSizes == null) {
@@ -113,7 +165,10 @@ public class InputsIndexer {
       Directory rootDir = proxyDirs.get(DigestUtil.toDigest(tree.getRootDigest()));
 
       Path fsRelative = fs.getPath(".");
-      files = getFilesFromDir(fsRelative, rootDir, accumulator).build();
+      ImmutableMap.Builder<Path, Path> linkAccumulator = ImmutableMap.builder();
+      collectInputs(fsRelative, rootDir, accumulator, linkAccumulator);
+      files = accumulator.build();
+      symlinks = linkAccumulator.build();
     }
     return files;
   }
@@ -125,8 +180,17 @@ public class InputsIndexer {
         .build();
   }
 
-  private ImmutableMap.Builder<Path, FileNode> getFilesFromDir(
-      Path dirPath, Directory dir, ImmutableMap.Builder<Path, FileNode> acc) {
+  private void collectInputs(
+      Path dirPath,
+      Directory dir,
+      ImmutableMap.Builder<Path, FileNode> acc,
+      ImmutableMap.Builder<Path, Path> linkAccumulator) {
+    directories.add(dirPath.normalize());
+    dir.getSymlinksList()
+        .forEach(
+            link ->
+                linkAccumulator.put(
+                    dirPath.resolve(link.getName()).normalize(), fs.getPath(link.getTarget())));
     dir.getFilesList()
         .forEach(
             fileNode -> {
@@ -138,11 +202,11 @@ public class InputsIndexer {
     dir.getDirectoriesList()
         .forEach(
             dirNode ->
-                getFilesFromDir(
+                collectInputs(
                     dirPath.resolve(dirNode.getName()),
                     this.proxyDirs.get(dirNode.getDigest()),
-                    acc));
-    return acc;
+                    acc,
+                    linkAccumulator));
   }
 
   private static boolean isToolInput(FileNode fileNode) {

@@ -35,26 +35,29 @@ public class WorkerInputs {
   private final ImmutableMap<Path, Long> inputSizes;
 
   public final ImmutableSet<Path> allToolInputs;
+  public final ImmutableMap<Path, Path> toolSymlinks;
 
   public WorkerInputs(
       Path opRoot,
       ImmutableSet<Path> absToolInputs,
       ImmutableSet<Path> opToolInputs,
       ImmutableMap<Path, Input> allInputs) {
-    this(opRoot, absToolInputs, opToolInputs, allInputs, ImmutableMap.of());
+    this(opRoot, absToolInputs, opToolInputs, allInputs, ImmutableMap.of(), ImmutableMap.of());
   }
 
-  public WorkerInputs(
+  private WorkerInputs(
       Path opRoot,
       ImmutableSet<Path> absToolInputs,
       ImmutableSet<Path> opToolInputs,
       ImmutableMap<Path, Input> allInputs,
-      ImmutableMap<Path, Long> inputSizes) {
+      ImmutableMap<Path, Long> inputSizes,
+      ImmutableMap<Path, Path> toolSymlinks) {
     this.opRoot = opRoot;
     this.absToolInputs = absToolInputs;
     this.opToolInputs = opToolInputs;
     this.allInputs = allInputs;
     this.inputSizes = inputSizes;
+    this.toolSymlinks = toolSymlinks;
 
     this.allToolInputs =
         ImmutableSet.<Path>builder().addAll(absToolInputs).addAll(opToolInputs).build();
@@ -133,6 +136,7 @@ public class WorkerInputs {
         absToolInputs,
         toolInputs,
         pathInputs,
-        workFilesContext.getPathInputSizes());
+        workFilesContext.getPathInputSizes(),
+        workFilesContext.getToolSymlinks());
   }
 }
