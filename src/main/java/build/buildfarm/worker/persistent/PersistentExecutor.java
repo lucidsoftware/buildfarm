@@ -138,6 +138,7 @@ public class PersistentExecutor {
         limits,
         timeout,
         workRootsDir,
+        null,
         resultBuilder,
         WorkerResources.Profile.NONE,
         (resources, work) -> work.call());
@@ -151,6 +152,58 @@ public class PersistentExecutor {
       ResourceLimits limits,
       Duration timeout,
       Path workRootsDir,
+      @javax.annotation.Nullable FetchResult fetchResult,
+      ActionResult.Builder resultBuilder)
+      throws IOException, InterruptedException {
+    return runOnPersistentWorker(
+        context,
+        operationName,
+        argsList,
+        envVars,
+        limits,
+        timeout,
+        workRootsDir,
+        fetchResult,
+        resultBuilder,
+        WorkerResources.Profile.NONE,
+        (resources, work) -> work.call());
+  }
+
+  public static Code runOnPersistentWorker(
+      WorkFilesContext context,
+      String operationName,
+      ImmutableList<String> argsList,
+      ImmutableMap<String, String> envVars,
+      ResourceLimits limits,
+      Duration timeout,
+      Path workRootsDir,
+      ActionResult.Builder resultBuilder,
+      WorkerResources.Profile resourceProfile,
+      RequestCtx.Execution execution)
+      throws IOException, InterruptedException {
+    return runOnPersistentWorker(
+        context,
+        operationName,
+        argsList,
+        envVars,
+        limits,
+        timeout,
+        workRootsDir,
+        null,
+        resultBuilder,
+        resourceProfile,
+        execution);
+  }
+
+  public static Code runOnPersistentWorker(
+      WorkFilesContext context,
+      String operationName,
+      ImmutableList<String> argsList,
+      ImmutableMap<String, String> envVars,
+      ResourceLimits limits,
+      Duration timeout,
+      Path workRootsDir,
+      @javax.annotation.Nullable FetchResult fetchResult,
       ActionResult.Builder resultBuilder,
       WorkerResources.Profile resourceProfile,
       RequestCtx.Execution execution)
@@ -209,7 +262,7 @@ public class PersistentExecutor {
     long persistentWorkerRequestStarted = PersistentWorkerMetrics.startTimer();
     long toolSetupStarted = PersistentWorkerMetrics.startTimer();
     try {
-      requestCoordinator.copyToolInputsIntoWorkerToolRoot(key, workerFiles);
+      requestCoordinator.copyToolInputsIntoWorkerToolRoot(key, workerFiles, fetchResult);
     } catch (IOException | RuntimeException e) {
       PersistentWorkerMetrics.observeRequest(
           PersistentWorkerMetrics.OUTCOME_TOOL_SETUP_FAILURE, persistentWorkerRequestStarted);
@@ -243,7 +296,8 @@ public class PersistentExecutor {
             .build();
 
     RequestCtx requestCtx =
-        new RequestCtx(request, context, workerFiles, timeout, persistentWorkerRequestStarted);
+        new RequestCtx(
+            request, context, workerFiles, timeout, fetchResult, persistentWorkerRequestStarted);
     requestCtx.execution = execution;
 
     // Run request
@@ -264,6 +318,9 @@ public class PersistentExecutor {
       Thread.currentThread().interrupt();
       throw e;
     } catch (Exception e) {
+      if (fetchResult != null) {
+        fetchResult.close();
+      }
       String debug =
           "\n\tRequest.initCmd: "
               + workerExecCmd

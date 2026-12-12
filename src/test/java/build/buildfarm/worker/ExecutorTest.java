@@ -21,10 +21,16 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import build.bazel.remote.execution.v2.Action;
 import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.Command;
+import build.bazel.remote.execution.v2.DigestFunction;
 import build.buildfarm.common.Claim;
+import build.buildfarm.v1test.Digest;
+import build.buildfarm.v1test.ExecuteEntry;
 import build.buildfarm.v1test.QueueEntry;
+import build.buildfarm.v1test.Tree;
+import build.buildfarm.worker.persistent.FetchResult;
 import build.buildfarm.worker.persistent.WorkFilesContext;
 import build.buildfarm.worker.resources.ResourceLimits;
 import com.google.common.collect.ImmutableList;
@@ -54,6 +60,7 @@ public class ExecutorTest {
     WorkerContext.IOResource pwResource = mock(WorkerContext.IOResource.class);
     WorkerContext.IOResource nativeResource = mock(WorkerContext.IOResource.class);
     Claim claim = mock(Claim.class);
+    FetchResult fetchedInputs = mock(FetchResult.class);
     when(claim.getPools()).thenReturn(List.of());
     ExecutionContext context =
         ExecutionContext.newBuilder()
@@ -64,7 +71,16 @@ public class ExecutorTest {
                     .addArguments("compiler")
                     .addArguments("@request.params")
                     .build())
-            .setQueueEntry(QueueEntry.getDefaultInstance())
+            .setQueueEntry(
+                QueueEntry.newBuilder()
+                    .setExecuteEntry(
+                        ExecuteEntry.newBuilder()
+                            .setActionDigest(
+                                Digest.newBuilder().setDigestFunction(DigestFunction.Value.SHA256)))
+                    .build())
+            .setAction(Action.getDefaultInstance())
+            .setTree(Tree.getDefaultInstance())
+            .setFetchResult(fetchedInputs)
             .setClaim(claim)
             .build();
     doAnswer(
@@ -95,7 +111,7 @@ public class ExecutorTest {
               WorkFilesContext files,
               Duration timeout,
               ActionResult.Builder result)
-              throws IOException {
+              throws IOException, InterruptedException {
             if (files != null) {
               assertThat(arguments)
                   .containsExactly("pw-wrapper", "compiler", "@request.params")
@@ -106,6 +122,15 @@ public class ExecutorTest {
                 .containsExactly("native-cgroup-wrapper", "compiler", "@request.params")
                 .inOrder();
             assertThat(resource).isSameInstanceAs(nativeResource);
+            verify(workerContext)
+                .createExecDir(
+                    org.mockito.ArgumentMatchers.eq("fallback"),
+                    org.mockito.ArgumentMatchers.any(),
+                    org.mockito.ArgumentMatchers.any(),
+                    org.mockito.ArgumentMatchers.eq(context.command),
+                    org.mockito.ArgumentMatchers.isNull(),
+                    org.mockito.ArgumentMatchers.any());
+            verify(fetchedInputs).close();
             return Code.OK;
           }
         };

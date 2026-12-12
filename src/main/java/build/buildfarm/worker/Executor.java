@@ -28,10 +28,13 @@ import build.bazel.remote.execution.v2.Action;
 import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.Command;
 import build.bazel.remote.execution.v2.Command.EnvironmentVariable;
+import build.bazel.remote.execution.v2.DigestFunction;
 import build.bazel.remote.execution.v2.ExecutionStage;
 import build.bazel.remote.execution.v2.Platform.Property;
 import build.buildfarm.common.Claim;
+import build.buildfarm.common.DigestUtil;
 import build.buildfarm.common.ProcessUtils;
+import build.buildfarm.common.ProxyDirectoriesIndex;
 import build.buildfarm.common.Time;
 import build.buildfarm.common.Write;
 import build.buildfarm.common.Write.NullWrite;
@@ -39,9 +42,10 @@ import build.buildfarm.common.config.BuildfarmConfigs;
 import build.buildfarm.common.config.ExecutionPolicy;
 import build.buildfarm.common.config.ExecutionWrapper;
 import build.buildfarm.v1test.Resource;
-import build.buildfarm.v1test.Tree;
 import build.buildfarm.worker.WorkerContext.IOResource;
+import build.buildfarm.worker.persistent.FetchResult;
 import build.buildfarm.worker.persistent.PersistentExecutor;
+import build.buildfarm.worker.persistent.PersistentWorkerDetection;
 import build.buildfarm.worker.persistent.WorkFilesContext;
 import build.buildfarm.worker.resources.ResourceLimits;
 import com.github.dockerjava.api.DockerClient;
@@ -294,6 +298,28 @@ public class Executor {
     }
   }
 
+  private void restoreRegularExecDir(String executionName)
+      throws IOException, InterruptedException {
+    DigestFunction.Value digestFunction =
+        executionContext.queueEntry.getExecuteEntry().getActionDigest().getDigestFunction();
+    UserPrincipal owner = null;
+    if (executionContext.claim.get(UserPrincipalLease.RESOURCE_NAME)
+        instanceof UserPrincipalLease ownerLease) {
+      owner = ownerLease.owner();
+    }
+    try {
+      workerContext.createExecDir(
+          executionName,
+          new ProxyDirectoriesIndex(executionContext.tree.getDirectoriesMap()),
+          DigestUtil.fromDigest(executionContext.action.getInputRootDigest(), digestFunction),
+          executionContext.command,
+          owner,
+          executionContext.workerExecutedMetadata);
+    } finally {
+      executionContext.fetchResult.close();
+    }
+  }
+
   private static Map<String, Interpolator> createInterpolations(
       Claim claim, Iterable<Property> properties) {
     Map<String, Interpolator> interpolations = new HashMap<>();
@@ -462,6 +488,14 @@ public class Executor {
     } finally {
       boolean wasInterrupted = Thread.interrupted();
       try {
+        FetchResult fetchedInputs = executionContext.fetchResult;
+        if (fetchedInputs != null) {
+          try {
+            fetchedInputs.close();
+          } catch (RuntimeException e) {
+            log.log(Level.WARNING, "Could not release persistent worker input references", e);
+          }
+        }
         // Now that the execution has finished we can return any of the claims against local
         // resources.
         executionContext.claim.release(EXECUTE_ACTION_STAGE);
@@ -513,6 +547,17 @@ public class Executor {
       @Nullable WorkFilesContext persistentWorkerFilesContext)
       throws IOException, InterruptedException {
     String executionName = executionContext.operation.getName();
+    if (persistentWorkerFilesContext == null && executionContext.fetchResult != null) {
+      // A native fallback must see the full action directory, and rematerializing it uses the
+      // caller's remaining timeout.
+      long started = System.nanoTime();
+      restoreRegularExecDir(executionName);
+      long remaining = Durations.toNanos(timeout) - (System.nanoTime() - started);
+      if (remaining <= 0) {
+        return Code.DEADLINE_EXCEEDED;
+      }
+      timeout = Durations.fromNanos(remaining);
+    }
     Command command = executionContext.command;
     Path workingDirectory = executionContext.execDir;
     if (!command.getWorkingDirectory().isEmpty()) {
@@ -654,11 +699,9 @@ public class Executor {
 
   @VisibleForTesting
   static boolean isPersistentWorkerEligible(
-      String actionMnemonic,
-      Collection<String> mnemonicAllowlist,
-      boolean executableIsTool) {
+      String actionMnemonic, Collection<String> mnemonicAllowlist, boolean executableIsTool) {
     return executableIsTool
-        && (mnemonicAllowlist.contains("*") || mnemonicAllowlist.contains(actionMnemonic));
+        && PersistentWorkerDetection.isAllowlisted(actionMnemonic, mnemonicAllowlist);
   }
 
   @SuppressWarnings("ConstantConditions")
@@ -732,6 +775,7 @@ public class Executor {
           limits,
           watchdogTimeout,
           PersistentExecutor.defaultWorkRootsDir,
+          executionContext.fetchResult,
           resultBuilder,
           profile,
           (resources, work) -> executePersistentRequest(resources, work, timeout));

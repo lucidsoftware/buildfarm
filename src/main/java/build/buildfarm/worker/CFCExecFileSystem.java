@@ -57,6 +57,7 @@ import java.nio.file.attribute.UserPrincipal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
@@ -78,25 +79,8 @@ public class CFCExecFileSystem implements ExecFileSystem {
           .name("materialize_exec_root_seconds")
           .labelNames("kind")
           .buckets(
-              0.001,
-              0.005,
-              0.01,
-              0.025,
-              0.05,
-              0.075,
-              0.1,
-              0.15,
-              0.2,
-              0.3,
-              0.5,
-              0.75,
-              1,
-              1.5,
-              2,
-              3,
-              5,
-              10,
-              30)
+              0.001, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1, 1.5, 2, 3,
+              5, 10, 30)
           .help("Wall time to materialize an action exec root, by materialization kind.")
           .register();
   // materialize_path_total{method}: composition of a materialization -- how much is cheap linking
@@ -119,7 +103,7 @@ public class CFCExecFileSystem implements ExecFileSystem {
   private final ImmutableMap<String, UserPrincipal> owners;
 
   // permit symlinks to point to absolute paths in inputs
-  private final boolean allowSymlinkTargetAbsolute;
+  protected final boolean allowSymlinkTargetAbsolute;
 
   protected final ExecutorService fetchService;
   protected final ExecutorService removeDirectoryService;
@@ -381,6 +365,53 @@ public class CFCExecFileSystem implements ExecFileSystem {
     public FileVisitResult visitFileFailed(Path file, IOException exc) {
       return FileVisitResult.CONTINUE;
     }
+
+    /**
+     * Resolves the child OutputDirectory for a directory node during tree traversal. Returns null
+     * if the parent is null or has no child with the given name.
+     */
+    protected static @Nullable OutputDirectory resolveChildOutputDirectory(
+        @Nullable OutputDirectory parent, String childName) {
+      return parent != null ? parent.getChild(childName) : null;
+    }
+  }
+
+  /**
+   * Drains all futures, collecting errors. Handles interrupts by cancelling remaining futures and
+   * re-throwing InterruptedException. Clears the thread interrupt flag between futures to avoid
+   * masking the source of interruption.
+   */
+  protected static void drainFutures(
+      Iterable<ListenableFuture<Void>> futures, ImmutableList.Builder<Throwable> exceptions)
+      throws InterruptedException {
+    InterruptedException interruptException = null;
+    boolean wasInterrupted = false;
+    for (ListenableFuture<Void> future : futures) {
+      if (interruptException != null || wasInterrupted) {
+        future.cancel(true);
+      } else {
+        try {
+          future.get();
+        } catch (CancellationException e) {
+          exceptions.add(e);
+        } catch (ExecutionException e) {
+          exceptions.add(e.getCause());
+        } catch (InterruptedException e) {
+          future.cancel(true);
+          interruptException = e;
+        }
+      }
+      wasInterrupted = Thread.interrupted() || wasInterrupted;
+    }
+    if (wasInterrupted) {
+      Thread.currentThread().interrupt();
+      if (interruptException == null) {
+        interruptException = new InterruptedException();
+      }
+    }
+    if (interruptException != null) {
+      throw interruptException;
+    }
   }
 
   @Override
@@ -409,35 +440,8 @@ public class CFCExecFileSystem implements ExecFileSystem {
 
       boolean success = false;
       try {
-        InterruptedException exception = null;
-        boolean wasInterrupted = false;
         ImmutableList.Builder<Throwable> exceptions = ImmutableList.builder();
-        for (ListenableFuture<Void> fetchedFuture : fetchedFutures) {
-          if (exception != null || wasInterrupted) {
-            fetchedFuture.cancel(true);
-          } else {
-            try {
-              fetchedFuture.get();
-            } catch (ExecutionException e) {
-              // just to ensure that no other code can react to interrupt status
-              exceptions.add(e.getCause());
-            } catch (InterruptedException e) {
-              fetchedFuture.cancel(true);
-              exception = e;
-            }
-          }
-          wasInterrupted = Thread.interrupted() || wasInterrupted;
-        }
-        if (wasInterrupted) {
-          Thread.currentThread().interrupt();
-          // unlikely, but worth guarding
-          if (exception == null) {
-            exception = new InterruptedException();
-          }
-        }
-        if (exception != null) {
-          throw exception;
-        }
+        drainFutures(fetchedFutures, exceptions);
         checkExecErrors(execDir, exceptions.build());
         success = true;
       } finally {
@@ -445,7 +449,6 @@ public class CFCExecFileSystem implements ExecFileSystem {
           Directories.remove(execDir, fileStore);
         }
       }
-
       log.log(Level.FINER, operationName + " stamping output directories");
       boolean stamped = false;
       try {
