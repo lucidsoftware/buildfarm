@@ -19,9 +19,11 @@ import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.Futures.transform;
 import static com.google.common.util.concurrent.Futures.transformAsync;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
 import static java.util.Collections.synchronizedList;
 
+import build.bazel.remote.execution.v2.Action;
 import build.bazel.remote.execution.v2.Command;
 import build.bazel.remote.execution.v2.DigestFunction;
 import build.bazel.remote.execution.v2.Directory;
@@ -34,6 +36,7 @@ import build.buildfarm.common.io.Directories;
 import build.buildfarm.v1test.Digest;
 import build.buildfarm.v1test.WorkerExecutedMetadata;
 import build.buildfarm.worker.ExecDirException.ViolationException;
+import build.buildfarm.worker.persistent.FetchResult;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -54,9 +57,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.Stack;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
 import java.util.logging.Level;
@@ -282,13 +283,31 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
     return OutputDirectory.parse(files, dirs, command.getEnvironmentVariablesList());
   }
 
+  private static long sumDirectorySize(
+      build.bazel.remote.execution.v2.Digest root,
+      Map<build.bazel.remote.execution.v2.Digest, Directory> index) {
+    long size = 0;
+    List<build.bazel.remote.execution.v2.Digest> digests = new ArrayList<>();
+    digests.add(root);
+    while (!digests.isEmpty()) {
+      Directory directory = index.get(digests.removeFirst());
+      for (FileNode fileNode : directory.getFilesList()) {
+        size += fileNode.getDigest().getSizeBytes();
+      }
+      Iterables.addAll(
+          digests,
+          Iterables.transform(directory.getDirectoriesList(), dirNode -> dirNode.getDigest()));
+    }
+    return size;
+  }
+
   class LinkExecFileVisitor extends ExecFileVisitor {
     private final Path root;
     private final Set<Path> linkedDirectories; // only need contains
     private final Map<build.bazel.remote.execution.v2.Digest, Directory>
         index; // only need retrieve
     private final OutputDirectory outputDirectoryRoot;
-    private final Stack<OutputDirectory> outputDirectories = new Stack<>();
+    private final List<OutputDirectory> outputDirectories = new ArrayList<>();
     private final List<String> inputFiles = synchronizedList(new ArrayList<>());
     private final List<build.bazel.remote.execution.v2.Digest> inputDirectories =
         synchronizedList(new ArrayList<>());
@@ -314,22 +333,6 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
       return inputDirectories;
     }
 
-    private long sumDirectorySize(build.bazel.remote.execution.v2.Digest root) {
-      long size = 0;
-      List<build.bazel.remote.execution.v2.Digest> digests = new ArrayList<>();
-      digests.add(root);
-      while (!digests.isEmpty()) {
-        Directory directory = index.get(digests.removeFirst());
-        for (FileNode fileNode : directory.getFilesList()) {
-          size += fileNode.getDigest().getSizeBytes();
-        }
-        Iterables.addAll(
-            digests,
-            Iterables.transform(directory.getDirectoriesList(), dirNode -> dirNode.getDigest()));
-      }
-      return size;
-    }
-
     @Override
     public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs)
         throws IOException {
@@ -337,10 +340,8 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
       if (outputDirectories.isEmpty()) {
         outputDirectory = outputDirectoryRoot;
       } else {
-        String name = dir.getFileName().toString();
-        OutputDirectory parentOutputDirectory = outputDirectories.peek();
-        outputDirectory =
-            parentOutputDirectory != null ? parentOutputDirectory.getChild(name) : null;
+        OutputDirectory parent = outputDirectories.get(outputDirectories.size() - 1);
+        outputDirectory = resolveChildOutputDirectory(parent, dir.getFileName().toString());
       }
       if (outputDirectory == null && linkedDirectories.contains(dir)) {
         Digest digest = (Digest) attrs.fileKey();
@@ -352,7 +353,7 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
                 pathResult -> {
                   inputDirectories.add(reapiDigest);
                   if (pathResult.isMissed()) {
-                    fetchedBytes(sumDirectorySize(reapiDigest));
+                    fetchedBytes(sumDirectorySize(reapiDigest, index));
                   }
                   return null;
                 },
@@ -362,7 +363,7 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
 
       FileVisitResult result = super.preVisitDirectory(dir, attrs);
       if (result == FileVisitResult.CONTINUE) {
-        outputDirectories.push(outputDirectory);
+        outputDirectories.add(outputDirectory);
       }
       return result;
     }
@@ -370,7 +371,7 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
     @Override
     public FileVisitResult postVisitDirectory(Path dir, IOException exc) {
       // this is only called when we've continued and placed onto stack
-      outputDirectories.pop();
+      outputDirectories.remove(outputDirectories.size() - 1);
       return super.postVisitDirectory(dir, exc);
     }
 
@@ -439,37 +440,8 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
       Iterable<ListenableFuture<Void>> fetchedFutures = visitor.futures();
       boolean success = false;
       try {
-        InterruptedException exception = null;
-        boolean wasInterrupted = false;
         ImmutableList.Builder<Throwable> exceptions = ImmutableList.builder();
-        for (ListenableFuture<Void> fetchedFuture : fetchedFutures) {
-          if (exception != null || wasInterrupted) {
-            fetchedFuture.cancel(true);
-          } else {
-            try {
-              fetchedFuture.get();
-            } catch (CancellationException e) {
-              exceptions.add(e);
-            } catch (ExecutionException e) {
-              // just to ensure that no other code can react to interrupt status
-              exceptions.add(e.getCause());
-            } catch (InterruptedException e) {
-              fetchedFuture.cancel(true);
-              exception = e;
-            }
-          }
-          wasInterrupted = Thread.interrupted() || wasInterrupted;
-        }
-        if (wasInterrupted) {
-          Thread.currentThread().interrupt();
-          // unlikely, but worth guarding
-          if (exception == null) {
-            exception = new InterruptedException();
-          }
-        }
-        if (exception != null) {
-          throw exception;
-        }
+        drainFutures(fetchedFutures, exceptions);
         checkExecErrors(execDir, exceptions.build());
         success = true;
       } finally {
@@ -502,6 +474,337 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
       return execDir;
     } finally {
       materializeTimer.observeDuration();
+    }
+  }
+
+  /**
+   * Creates a lightweight exec dir with output directory stubs only — no input links, no CAS refs.
+   * Used for persistent workers where inputs are materialized directly into the worker exec root.
+   */
+  @Override
+  public Path createLightweightExecDir(String operationName, Command command) throws IOException {
+    Path execDir = root().resolve(operationName);
+    if (Files.exists(execDir)) {
+      Directories.remove(execDir, fileStore);
+    }
+    try {
+      Files.createDirectories(execDir);
+      OutputDirectory outputDirectory = createOutputDirectory(command);
+      outputDirectory.stamp(execDir);
+      return execDir;
+    } catch (IOException | RuntimeException e) {
+      try {
+        if (Files.exists(execDir)) {
+          Directories.remove(execDir, fileStore);
+        }
+      } catch (IOException cleanupException) {
+        e.addSuppressed(cleanupException);
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Fetches all non-tool inputs into local CAS and increments references, without creating any
+   * links. Returns a FetchResult carrying CAS paths and ref keys for deferred linking by
+   * ProtoCoordinator.
+   *
+   * <p>Uses the configured linked-input-directory whitelist, excluding directories that contain a
+   * tool input or overlap an output, to determine which entries to fetch as directories versus
+   * individual files. This granularity must match what ProtoCoordinator will use for linking.
+   *
+   * <p>Self-cleaning on failure: decrements all partially-incremented refs in a finally block.
+   */
+  @Override
+  public FetchResult fetchAndRefInputs(
+      Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
+      DigestFunction.Value digestFunction,
+      Action action,
+      Command command,
+      Set<String> toolInputPaths,
+      WorkerExecutedMetadata.Builder workerExecutedMetadata)
+      throws IOException, InterruptedException {
+    build.buildfarm.v1test.Digest inputRootDigest =
+        DigestUtil.fromDigest(action.getInputRootDigest(), digestFunction);
+
+    Set<String> linkedDirectoryPaths =
+        linkInputDirectories
+            ? linkedDirectories(
+                directoriesIndex,
+                DigestUtil.toDigest(inputRootDigest),
+                ImmutableSet.copyOf(command.getOutputPathsList()))
+            : ImmutableSet.of();
+    if (!toolInputPaths.isEmpty() && !linkedDirectoryPaths.isEmpty()) {
+      ImmutableSet.Builder<String> filtered = ImmutableSet.builder();
+      for (String directory : linkedDirectoryPaths) {
+        boolean containsToolInput = false;
+        String prefix = directory + "/";
+        for (String toolInput : toolInputPaths) {
+          if (toolInput.equals(directory) || toolInput.startsWith(prefix)) {
+            containsToolInput = true;
+            break;
+          }
+        }
+        if (!containsToolInput) {
+          filtered.add(directory);
+        }
+      }
+      linkedDirectoryPaths = filtered.build();
+    }
+
+    // Walk the protobuf input tree (same as createExecDir but without creating links)
+    OutputDirectory outputDirectory = createOutputDirectory(command);
+    ExecTree execTree = new ExecTree(directoriesIndex);
+
+    // Walk the tree with a visitor that collects CAS paths without creating links.
+    // We use root() as the walk root for relativize(). No files are created at this path —
+    // the visitor only calls fileCache.put/putDirectory, not filesystem operations.
+    Path walkRoot = root();
+    FetchRefVisitor visitor =
+        new FetchRefVisitor(
+            workerExecutedMetadata,
+            walkRoot,
+            directoriesIndex,
+            linkedDirectoryPaths,
+            toolInputPaths,
+            outputDirectory);
+    // Drain even if walking failed, so each completed fetch is tracked before releasing refs.
+    boolean success = false;
+    try {
+      ImmutableList.Builder<Throwable> exceptions = ImmutableList.builder();
+      try {
+        execTree.walk(walkRoot, inputRootDigest, visitor);
+      } catch (IOException | RuntimeException e) {
+        exceptions.add(e);
+      }
+      drainFutures(visitor.futures(), exceptions);
+      checkExecErrors(root(), exceptions.build());
+      success = true;
+    } finally {
+      if (!success) {
+        // Decrement all refs that were successfully incremented
+        List<String> refKeys = visitor.refKeys();
+        List<build.bazel.remote.execution.v2.Digest> refDigests = visitor.refDigests();
+        if (!refKeys.isEmpty() || !refDigests.isEmpty()) {
+          fileCache.decrementReferences(refKeys, refDigests, digestFunction);
+        }
+      }
+    }
+
+    return new FetchResult(
+        ImmutableList.copyOf(visitor.entries()),
+        ImmutableSet.copyOf(visitor.descendedDirectories()),
+        ImmutableList.copyOf(visitor.refKeys()),
+        ImmutableList.copyOf(visitor.refDigests()),
+        digestFunction,
+        fileCache,
+        ImmutableMap.copyOf(visitor.toolInputCasPaths()),
+        ImmutableSet.copyOf(visitor.zeroSizeToolInputPaths()));
+  }
+
+  /**
+   * Visitor that walks the protobuf input tree and collects CAS paths for deferred linking, without
+   * creating any filesystem links. Each input is fetched into local CAS with a reference held, and
+   * an entry is recorded in the provided lists for later use by ProtoCoordinator.
+   */
+  private class FetchRefVisitor extends ExecFileVisitor {
+    private final Path walkRoot;
+    private final Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex;
+    private final Set<String> linkedDirectoryPaths;
+    private final Set<String> toolInputPaths;
+    private final List<OutputDirectory> outputDirectoryStack = new ArrayList<>();
+    private final List<String> refKeys = synchronizedList(new ArrayList<>());
+    private final List<build.bazel.remote.execution.v2.Digest> refDigests =
+        synchronizedList(new ArrayList<>());
+    private final List<FetchResult.Entry> entries = synchronizedList(new ArrayList<>());
+    // Relative paths of directories the walk kept real (descended into) rather than linking as a
+    // unit. linkFromFetchResult materializes these as real directories (implicitly, as link
+    // parents); cleanup removes them bottom-up once their links are gone.
+    private final List<String> descendedDirectories = synchronizedList(new ArrayList<>());
+    private final ConcurrentHashMap<String, Path> toolInputCasPaths = new ConcurrentHashMap<>();
+    private final Set<String> zeroSizeToolInputPaths = ConcurrentHashMap.newKeySet();
+    private final OutputDirectory rootOutputDirectory;
+
+    FetchRefVisitor(
+        WorkerExecutedMetadata.Builder workerExecutedMetadata,
+        Path walkRoot,
+        Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
+        Set<String> linkedDirectoryPaths,
+        Set<String> toolInputPaths,
+        OutputDirectory rootOutputDirectory) {
+      super(workerExecutedMetadata);
+      this.walkRoot = walkRoot;
+      this.directoriesIndex = directoriesIndex;
+      this.linkedDirectoryPaths = linkedDirectoryPaths;
+      this.toolInputPaths = toolInputPaths;
+      this.rootOutputDirectory = rootOutputDirectory;
+    }
+
+    List<String> refKeys() {
+      return refKeys;
+    }
+
+    List<build.bazel.remote.execution.v2.Digest> refDigests() {
+      return refDigests;
+    }
+
+    List<FetchResult.Entry> entries() {
+      return entries;
+    }
+
+    List<String> descendedDirectories() {
+      return descendedDirectories;
+    }
+
+    ConcurrentHashMap<String, Path> toolInputCasPaths() {
+      return toolInputCasPaths;
+    }
+
+    Set<String> zeroSizeToolInputPaths() {
+      return zeroSizeToolInputPaths;
+    }
+
+    @Override
+    public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs)
+        throws IOException {
+      // Check before dir.getFileName() which could be null for root paths.
+      if (outputDirectoryStack.isEmpty()) {
+        outputDirectoryStack.add(rootOutputDirectory);
+        return FileVisitResult.CONTINUE;
+      }
+
+      OutputDirectory parent = outputDirectoryStack.get(outputDirectoryStack.size() - 1);
+      OutputDirectory outputDirectory =
+          resolveChildOutputDirectory(parent, dir.getFileName().toString());
+
+      String relativePath = walkRoot.relativize(dir).toString();
+
+      if (outputDirectory == null && linkedDirectoryPaths.contains(relativePath)) {
+        workerExecutedMetadata.addLinkedInputDirectories(relativePath);
+        build.buildfarm.v1test.Digest digest = (build.buildfarm.v1test.Digest) attrs.fileKey();
+        build.bazel.remote.execution.v2.Digest reapiDigest = DigestUtil.toDigest(digest);
+        futures.add(
+            transform(
+                fileCache.putDirectory(digest, directoriesIndex, fetchService),
+                pathResult -> {
+                  refDigests.add(reapiDigest);
+                  if (pathResult.isMissed()) {
+                    fetchedBytes(sumDirectorySize(reapiDigest, directoriesIndex));
+                  }
+                  entries.add(
+                      new FetchResult.Entry(
+                          relativePath,
+                          FetchResult.EntryType.DIRECTORY,
+                          pathResult.path(),
+                          null,
+                          reapiDigest,
+                          null));
+                  return null;
+                },
+                directExecutor()));
+        return FileVisitResult.SKIP_SUBTREE;
+      }
+
+      // Kept real (descended into rather than linked as a unit): record it so cleanup can remove
+      // the real directory once empty.
+      descendedDirectories.add(relativePath);
+      outputDirectoryStack.add(outputDirectory);
+      return FileVisitResult.CONTINUE;
+    }
+
+    @Override
+    public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+      String relativePath = walkRoot.relativize(file).toString();
+
+      // Tool inputs are managed through the shared tool root mechanism
+      // (see ProtoCoordinator#copyToolInputsIntoWorkerToolRoot), so they are fetched+ref'd
+      // into CAS but kept out of entries() — they must not be linked directly into the
+      // worker exec root.
+      if (toolInputPaths.contains(relativePath)) {
+        if (attrs.isRegularFile()) {
+          ExecFileSystem.ExecFileAttributes fileAttrs = (ExecFileSystem.ExecFileAttributes) attrs;
+          build.buildfarm.v1test.Digest digest = (build.buildfarm.v1test.Digest) attrs.fileKey();
+          if (digest.getSize() > 0) {
+            String key = fileCache.getKey(digest, fileAttrs.isExecutable());
+            futures.add(
+                transform(
+                    fileCache.put(digest, fileAttrs.isExecutable(), fetchService),
+                    pathResult -> {
+                      refKeys.add(key);
+                      toolInputCasPaths.put(relativePath, pathResult.path());
+                      return null;
+                    },
+                    directExecutor()));
+          } else {
+            // Zero-size tool input (e.g. _repo_mapping in .runfiles): no CAS entry.
+            // Track separately for copyToolInputsIntoWorkerToolRoot to create as empty file.
+            zeroSizeToolInputPaths.add(relativePath);
+          }
+        }
+        return FileVisitResult.CONTINUE;
+      }
+
+      if (attrs.isSymbolicLink()) {
+        // SymlinkNode: no CAS ref, just track for later creation.
+        // Validate absolute symlink target against config (matching putSymlink behavior).
+        ExecFileSystem.ExecSymlinkAttributes symlinkAttrs =
+            (ExecFileSystem.ExecSymlinkAttributes) attrs;
+        String target = symlinkAttrs.target();
+        Path targetPath = file.getFileSystem().getPath(target);
+        if (targetPath.isAbsolute() && !allowSymlinkTargetAbsolute) {
+          futures.add(
+              immediateFailedFuture(
+                  new IOException(
+                      "absolute symlink target not allowed: " + target + " for " + file)));
+          return FileVisitResult.TERMINATE;
+        }
+        entries.add(
+            new FetchResult.Entry(
+                relativePath, FetchResult.EntryType.SYMLINK_NODE, null, null, null, target));
+        return FileVisitResult.CONTINUE;
+      }
+
+      if (!attrs.isRegularFile()) {
+        futures.add(immediateFailedFuture(new IOException("unknown file type for " + file)));
+        return FileVisitResult.TERMINATE;
+      }
+
+      ExecFileSystem.ExecFileAttributes fileAttrs = (ExecFileSystem.ExecFileAttributes) attrs;
+      build.buildfarm.v1test.Digest digest = (build.buildfarm.v1test.Digest) attrs.fileKey();
+
+      if (digest.getSize() == 0) {
+        // Zero-size file: no CAS entry, track for creation
+        entries.add(
+            new FetchResult.Entry(
+                relativePath, FetchResult.EntryType.ZERO_SIZE_FILE, null, null, null, null));
+        return FileVisitResult.CONTINUE;
+      }
+
+      // Regular file: fetch+ref, track CAS path and key
+      String key = fileCache.getKey(digest, fileAttrs.isExecutable());
+      futures.add(
+          transform(
+              fileCache.put(digest, fileAttrs.isExecutable(), fetchService),
+              pathResult -> {
+                refKeys.add(key);
+                entries.add(
+                    new FetchResult.Entry(
+                        relativePath,
+                        FetchResult.EntryType.FILE,
+                        pathResult.path(),
+                        key,
+                        null,
+                        null));
+                return null;
+              },
+              directExecutor()));
+      return FileVisitResult.CONTINUE;
+    }
+
+    @Override
+    public FileVisitResult postVisitDirectory(Path dir, IOException exc) {
+      outputDirectoryStack.remove(outputDirectoryStack.size() - 1);
+      return FileVisitResult.CONTINUE;
     }
   }
 

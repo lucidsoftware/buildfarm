@@ -36,45 +36,15 @@ public class ExecuteActionStage extends PipelineStage {
           .labelNames("mnemonic", "persistent_worker")
           .help("Execution time in ms.")
           .buckets(
-              100,
-              250,
-              500,
-              1000,
-              2500,
-              5000,
-              10000,
-              30000,
-              60000,
-              120000,
-              300000,
-              600000,
-              900000,
-              1200000,
-              1800000,
-              3600000)
+              100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000, 300000, 600000, 900000,
+              1200000, 1800000, 3600000)
           .register();
   private static final Histogram executionStallTime =
       Histogram.build()
           .name("execution_stall_time_ms")
           .help("Execution stall time in ms.")
           .buckets(
-              0.01,
-              0.025,
-              0.05,
-              0.1,
-              0.25,
-              0.5,
-              1,
-              2.5,
-              5,
-              10,
-              25,
-              50,
-              100,
-              250,
-              500,
-              1000,
-              5000,
+              0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500, 1000, 5000,
               30000)
           .register();
   private static final int IDLE_STAGE_CLOSED_MS = 10;
@@ -92,6 +62,15 @@ public class ExecuteActionStage extends PipelineStage {
       @Override
       public void put(ExecutionContext executionContext) throws InterruptedException {
         try {
+          // Close FetchResult to decrement CAS refs (idempotent — safe if already closed).
+          // Must happen before destroyExecDir since the lightweight exec dir has no CAS refs.
+          if (executionContext.fetchResult != null) {
+            try {
+              executionContext.fetchResult.close();
+            } catch (Exception e) {
+              log.log(Level.SEVERE, "error closing FetchResult on error path", e);
+            }
+          }
           workerContext.destroyExecDir(executionContext.execDir);
         } catch (IOException e) {
           log.log(

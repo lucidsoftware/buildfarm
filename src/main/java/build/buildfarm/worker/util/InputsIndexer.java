@@ -98,6 +98,20 @@ public class InputsIndexer {
     return toolInputs;
   }
 
+  /** True when an output would occupy an input path or traverse an input symlink. */
+  public boolean conflictsWithOutput(Path path) {
+    Path relative = pathTransform(path).normalize();
+    if (getAllFiles().containsKey(relative) || directories.contains(relative)) {
+      return true;
+    }
+    for (Path ancestor = relative; ancestor != null; ancestor = ancestor.getParent()) {
+      if (symlinks.containsKey(ancestor)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** Returns the action's relative symlinks, keyed by input-root-relative paths. */
   public ImmutableMap<Path, Path> getInputSymlinks() {
     getAllFiles();
