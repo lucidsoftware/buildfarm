@@ -16,6 +16,7 @@ package build.buildfarm.worker.persistent;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Maps;
 import com.google.devtools.build.lib.worker.WorkerProtocol.Input;
 import com.google.protobuf.ByteString;
 import java.io.IOException;
@@ -35,26 +36,42 @@ public class WorkerInputs {
   private final ImmutableMap<Path, Long> inputSizes;
 
   public final ImmutableSet<Path> allToolInputs;
+  // Symlink paths and their targets are relative. Only the tool links are part of the worker key.
+  public final ImmutableMap<Path, Path> toolSymlinks;
+  public final ImmutableMap<Path, Path> requestSymlinks;
 
   public WorkerInputs(
       Path opRoot,
       ImmutableSet<Path> absToolInputs,
       ImmutableSet<Path> opToolInputs,
       ImmutableMap<Path, Input> allInputs) {
-    this(opRoot, absToolInputs, opToolInputs, allInputs, ImmutableMap.of());
+    this(
+        opRoot,
+        absToolInputs,
+        opToolInputs,
+        allInputs,
+        ImmutableMap.of(),
+        ImmutableMap.of(),
+        ImmutableMap.of());
   }
 
-  public WorkerInputs(
+  private WorkerInputs(
       Path opRoot,
       ImmutableSet<Path> absToolInputs,
       ImmutableSet<Path> opToolInputs,
       ImmutableMap<Path, Input> allInputs,
-      ImmutableMap<Path, Long> inputSizes) {
+      ImmutableMap<Path, Long> inputSizes,
+      ImmutableMap<Path, Path> toolSymlinks,
+      ImmutableMap<Path, Path> inputSymlinks) {
     this.opRoot = opRoot;
     this.absToolInputs = absToolInputs;
     this.opToolInputs = opToolInputs;
     this.allInputs = allInputs;
     this.inputSizes = inputSizes;
+    this.toolSymlinks = toolSymlinks;
+    this.requestSymlinks =
+        ImmutableMap.copyOf(
+            Maps.filterKeys(inputSymlinks, path -> !toolSymlinks.containsKey(path)));
 
     this.allToolInputs =
         ImmutableSet.<Path>builder().addAll(absToolInputs).addAll(opToolInputs).build();
@@ -70,7 +87,7 @@ public class WorkerInputs {
   }
 
   public boolean containsTool(Path tool) {
-    return allToolInputs.contains(opRoot.resolve(tool));
+    return allToolInputs.contains(opRoot.resolve(tool).normalize());
   }
 
   public Path relativizeInput(Path newRoot, Path input) {
@@ -133,6 +150,8 @@ public class WorkerInputs {
         absToolInputs,
         toolInputs,
         pathInputs,
-        workFilesContext.getPathInputSizes());
+        workFilesContext.getPathInputSizes(),
+        workFilesContext.getToolSymlinks(),
+        workFilesContext.getInputSymlinks());
   }
 }

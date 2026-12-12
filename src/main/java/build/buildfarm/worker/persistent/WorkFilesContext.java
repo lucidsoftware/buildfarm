@@ -85,6 +85,14 @@ public class WorkFilesContext {
     return toolInputs;
   }
 
+  public synchronized ImmutableMap<Path, Path> getInputSymlinks() {
+    return inputsIndexer.getInputSymlinks();
+  }
+
+  public synchronized ImmutableMap<Path, Path> getToolSymlinks() {
+    return inputsIndexer.getToolSymlinks();
+  }
+
   public ImmutableMap<Path, Long> getPathInputSizes() {
     synchronized (this) {
       if (pathInputSizes == null) {

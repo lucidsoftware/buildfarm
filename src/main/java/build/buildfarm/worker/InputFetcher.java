@@ -32,11 +32,17 @@ import build.bazel.remote.execution.v2.RequestMetadata;
 import build.buildfarm.common.DigestUtil;
 import build.buildfarm.common.OperationFailer;
 import build.buildfarm.common.ProxyDirectoriesIndex;
+import build.buildfarm.common.config.BuildfarmConfigs;
 import build.buildfarm.v1test.ExecuteEntry;
 import build.buildfarm.v1test.QueuedOperation;
 import build.buildfarm.v1test.Tree;
+import build.buildfarm.worker.persistent.FetchResult;
+import build.buildfarm.worker.persistent.PersistentExecutor;
+import build.buildfarm.worker.persistent.PersistentWorkerDetection;
+import build.buildfarm.worker.util.InputsIndexer;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Stopwatch;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.longrunning.Operation;
 import com.google.protobuf.Any;
@@ -48,6 +54,7 @@ import com.google.rpc.Code;
 import com.google.rpc.Status;
 import io.grpc.Deadline;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.UserPrincipal;
 import java.util.ArrayList;
@@ -231,7 +238,9 @@ public class InputFetcher implements Runnable {
 
     final Map<Digest, Directory> directoriesIndex;
     QueuedOperation queuedOperation;
+    Command command;
     Path execDir;
+    FetchResult fetchResult = null;
     try {
       queuedOperation = workerContext.getQueuedOperation(executionContext.queueEntry);
       List<String> constraintFailures = validateQueuedOperation(queuedOperation);
@@ -250,21 +259,63 @@ public class InputFetcher implements Runnable {
       build.buildfarm.v1test.Digest inputRootDigest =
           DigestUtil.fromDigest(queuedOperation.getAction().getInputRootDigest(), digestFunction);
 
+      Command originalCommand = queuedOperation.getCommand();
+      Directory root =
+          directoriesIndex.get(DigestUtil.toDigest(queuedOperation.getTree().getRootDigest()));
+      String executable =
+          getExecutablePath(originalCommand.getArguments(0), root, directoriesIndex);
+      command = originalCommand.toBuilder().setArguments(0, executable).build();
+      String mnemonic = executionContext.metadata.getRequestMetadata().getActionMnemonic();
       UserPrincipal owner = null;
       if (executionContext.claim.get(UserPrincipalLease.RESOURCE_NAME)
           instanceof UserPrincipalLease ownerLease) {
         owner = ownerLease.owner();
       }
 
+      var workerConfig = BuildfarmConfigs.getInstance().getWorker();
+      if (PersistentWorkerDetection.isAllowlisted(
+              mnemonic, workerConfig.getPersistentWorkerActionMnemonicAllowlist())
+          && workerContext.isLinkExecFileSystem()) {
+        var indexer =
+            new InputsIndexer(queuedOperation.getTree(), PersistentExecutor.defaultWorkRootsDir);
+        var toolPaths = indexer.getToolInputs();
+        Path toolRoot = PersistentExecutor.defaultWorkRootsDir;
+        if (toolPaths.containsKey(toolRoot.resolve(executable).normalize())
+            && !outputsConflictWithInputs(command, indexer)) {
+          var excludedPaths = ImmutableSet.<String>builder();
+          toolPaths
+              .keySet()
+              .forEach(path -> excludedPaths.add(toolRoot.relativize(path).toString()));
+          indexer.getToolSymlinks().keySet().forEach(path -> excludedPaths.add(path.toString()));
+          fetchResult =
+              workerContext.fetchAndRefInputs(
+                  directoriesIndex,
+                  digestFunction,
+                  queuedOperation.getAction(),
+                  command,
+                  excludedPaths.build(),
+                  executionContext.workerExecutedMetadata);
+          if (!canHardlinkInputs(fetchResult, toolRoot)) {
+            closeFetchResult(fetchResult, executionName);
+            fetchResult = null;
+          }
+        }
+      }
       execDir =
-          workerContext.createExecDir(
-              executionName,
-              directoriesIndex,
-              inputRootDigest,
-              queuedOperation.getCommand(),
-              owner,
-              executionContext.workerExecutedMetadata);
+          fetchResult == null
+              ? workerContext.createExecDir(
+                  executionName,
+                  directoriesIndex,
+                  inputRootDigest,
+                  originalCommand,
+                  owner,
+                  executionContext.workerExecutedMetadata)
+              : workerContext.createLightweightExecDir(executionName, command);
     } catch (IOException e) {
+      // Close FetchResult to decrement CAS refs if fetchAndRefInputs succeeded
+      // but a subsequent operation (e.g., createLightweightExecDir) failed.
+      closeFetchResult(fetchResult, executionName);
+      fetchResult = null;
       Status.Builder status = Status.newBuilder().setMessage("Error creating exec dir");
       if (e instanceof ExecDirException execDirEx) {
         execDirEx.toStatus(status);
@@ -276,40 +327,73 @@ public class InputFetcher implements Runnable {
       executedAction.setInputFetchCompletedTimestamp(Timestamps.now());
       failOperation(executedAction.build(), status.build());
       return 0;
+    } catch (RuntimeException | InterruptedException e) {
+      // fetchAndRefInputs may have succeeded before a subsequent operation threw unchecked.
+      closeFetchResult(fetchResult, executionName);
+      throw e;
     }
     success = true;
-
-    /* tweak command executable used */
-    String programName = queuedOperation.getCommand().getArguments(0);
-    Directory root =
-        directoriesIndex.get(DigestUtil.toDigest(queuedOperation.getTree().getRootDigest()));
-    Command command =
-        queuedOperation.getCommand().toBuilder()
-            .clearArguments()
-            .addArguments(getExecutablePath(programName, root, directoriesIndex))
-            .addAllArguments(Iterables.skip(queuedOperation.getCommand().getArgumentsList(), 1))
-            .build();
-
-    executedAction.setInputFetchCompletedTimestamp(Timestamps.now());
-    putOperation();
 
     // we are now responsible for destroying the exec dir if anything goes wrong
     boolean completed = false;
     try {
+      executedAction.setInputFetchCompletedTimestamp(Timestamps.now());
+      putOperation();
       long fetchUSecs = stopwatch.elapsed(MICROSECONDS);
-      proceedToOutput(queuedOperation.getAction(), command, execDir, queuedOperation.getTree());
+      proceedToOutput(
+          queuedOperation.getAction(), command, execDir, queuedOperation.getTree(), fetchResult);
       completed = true;
       return stopwatch.elapsed(MICROSECONDS) - fetchUSecs;
     } finally {
       if (!completed) {
-        try {
-          workerContext.destroyExecDir(execDir);
-        } catch (IOException e) {
-          log.log(
-              Level.SEVERE,
-              format("error deleting exec dir for %s after interrupt", executionName));
-        }
+        cleanUpFetchedInputs(execDir, fetchResult, executionName);
       }
+    }
+  }
+
+  private static boolean outputsConflictWithInputs(Command command, InputsIndexer indexer) {
+    Iterable<String> outputs =
+        command.getOutputPathsCount() == 0
+            ? Iterables.concat(command.getOutputFilesList(), command.getOutputDirectoriesList())
+            : command.getOutputPathsList();
+    Path workingDirectory = Path.of(command.getWorkingDirectory());
+    return Iterables.any(
+        outputs, output -> indexer.conflictsWithOutput(workingDirectory.resolve(output)));
+  }
+
+  private static boolean canHardlinkInputs(FetchResult result, Path toolRoot) throws IOException {
+    for (FetchResult.Entry entry : result.entries()) {
+      if (entry.type() == FetchResult.EntryType.FILE) {
+        Files.createDirectories(toolRoot);
+        return Files.getFileStore(toolRoot).equals(Files.getFileStore(entry.casPath()));
+      }
+    }
+    return true;
+  }
+
+  private void closeFetchResult(@Nullable FetchResult fetchResult, String executionName) {
+    if (fetchResult == null) {
+      return;
+    }
+    try {
+      fetchResult.close();
+    } catch (RuntimeException e) {
+      log.log(Level.SEVERE, format("error closing FetchResult for %s", executionName), e);
+    }
+  }
+
+  private void cleanUpFetchedInputs(
+      Path execDir, @Nullable FetchResult fetchResult, String executionName)
+      throws InterruptedException {
+    // Close FetchResult to decrement CAS refs before destroying the lightweight exec dir.
+    // Idempotent
+    // if the executor or coordinator already closed it.
+    closeFetchResult(fetchResult, executionName);
+    try {
+      workerContext.destroyExecDir(execDir);
+    } catch (IOException e) {
+      log.log(
+          Level.SEVERE, format("error deleting exec dir for %s after interrupt", executionName));
     }
   }
 
@@ -320,7 +404,8 @@ public class InputFetcher implements Runnable {
   @SuppressWarnings(
       "PMD.UnusedLocalVariable") // PMD thinks that the try-with-resources is not used. See
   // https://github.com/pmd/pmd/issues/5747
-  private void proceedToOutput(Action action, Command command, Path execDir, Tree tree)
+  private void proceedToOutput(
+      Action action, Command command, Path execDir, Tree tree, @Nullable FetchResult fetchResult)
       throws InterruptedException {
     // switch poller to disable deadline
     executionContext.poller.pause();
@@ -341,6 +426,7 @@ public class InputFetcher implements Runnable {
             .setCommand(command)
             .setTree(tree)
             .setMarketExecution(workerContext.shouldMarketExecution(requestMetadata))
+            .setFetchResult(fetchResult)
             .build();
     boolean claimed;
     // PMD exemption false positive: unused variable
@@ -359,6 +445,7 @@ public class InputFetcher implements Runnable {
       String executionName = executionContext.queueEntry.getExecuteEntry().getOperationName();
       log.log(Level.FINER, "InputFetcher: Execution " + executionName + " Failed to claim output");
 
+      cleanUpFetchedInputs(execDir, fetchResult, executionName);
       owner.error().put(fetchedExecutionContext);
     }
     polling = false;

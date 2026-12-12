@@ -23,9 +23,11 @@ import static com.google.common.base.Preconditions.checkState;
 import static java.lang.String.format;
 import static java.util.concurrent.TimeUnit.DAYS;
 
+import build.bazel.remote.execution.v2.Action;
 import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.Command;
 import build.bazel.remote.execution.v2.Compressor;
+import build.bazel.remote.execution.v2.DigestFunction;
 import build.bazel.remote.execution.v2.Directory;
 import build.bazel.remote.execution.v2.ExecutionStage;
 import build.bazel.remote.execution.v2.Platform;
@@ -58,6 +60,7 @@ import build.buildfarm.v1test.Digest;
 import build.buildfarm.v1test.QueueEntry;
 import build.buildfarm.v1test.QueuedOperation;
 import build.buildfarm.v1test.WorkerExecutedMetadata;
+import build.buildfarm.worker.CFCLinkExecFileSystem;
 import build.buildfarm.worker.CPULease;
 import build.buildfarm.worker.DequeueMatchEvaluator;
 import build.buildfarm.worker.ExecFileSystem;
@@ -71,6 +74,7 @@ import build.buildfarm.worker.cgroup.Cpu;
 import build.buildfarm.worker.cgroup.Group;
 import build.buildfarm.worker.cgroup.Mem;
 import build.buildfarm.worker.cgroup.PersistentWorkerCgroup;
+import build.buildfarm.worker.persistent.FetchResult;
 import build.buildfarm.worker.resources.LocalResourceSet;
 import build.buildfarm.worker.resources.ResourceDecider;
 import build.buildfarm.worker.resources.ResourceLimits;
@@ -133,23 +137,7 @@ class ShardWorkerContext implements WorkerContext {
           .name("destroy_exec_root_seconds")
           .labelNames("outcome")
           .help("Wall time to destroy an action execution root.")
-          .buckets(
-              0.001,
-              0.005,
-              0.01,
-              0.025,
-              0.05,
-              0.1,
-              0.25,
-              0.5,
-              1,
-              2.5,
-              5,
-              10,
-              30,
-              60,
-              120,
-              300)
+          .buckets(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300)
           .register();
 
   private static BuildfarmConfigs configs = BuildfarmConfigs.getInstance();
@@ -903,6 +891,29 @@ class ShardWorkerContext implements WorkerContext {
           .labels(outcome)
           .observe((System.nanoTime() - startedNanos) / 1_000_000_000.0);
     }
+  }
+
+  @Override
+  public boolean isLinkExecFileSystem() {
+    return execFileSystem instanceof CFCLinkExecFileSystem;
+  }
+
+  @Override
+  public FetchResult fetchAndRefInputs(
+      Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
+      DigestFunction.Value digestFunction,
+      Action action,
+      Command command,
+      Set<String> toolInputPaths,
+      WorkerExecutedMetadata.Builder workerExecutedMetadata)
+      throws IOException, InterruptedException {
+    return execFileSystem.fetchAndRefInputs(
+        directoriesIndex, digestFunction, action, command, toolInputPaths, workerExecutedMetadata);
+  }
+
+  @Override
+  public Path createLightweightExecDir(String operationName, Command command) throws IOException {
+    return execFileSystem.createLightweightExecDir(operationName, command);
   }
 
   @Override

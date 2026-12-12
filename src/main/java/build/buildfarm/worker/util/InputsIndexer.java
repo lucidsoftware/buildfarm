@@ -25,7 +25,9 @@ import com.google.common.collect.ImmutableMap;
 import com.google.devtools.build.lib.worker.WorkerProtocol.Input;
 import java.nio.file.FileSystem;
 import java.nio.file.Path;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Organizes action Inputs into files, extracting their paths, and differentiates tool inputs (e.g.
@@ -45,6 +47,8 @@ public class InputsIndexer {
   final Path opRoot;
 
   ImmutableMap<Path, FileNode> files = null;
+  private final Set<Path> directories = new HashSet<>();
+  private ImmutableMap<Path, Path> symlinks;
   ImmutableMap<Path, Input> absPathInputs = null;
   ImmutableMap<Path, Long> inputSizes = null;
   ImmutableMap<Path, Input> toolInputs = null;
@@ -94,6 +98,70 @@ public class InputsIndexer {
     return toolInputs;
   }
 
+  /** True when an output would occupy an input path or traverse an input symlink. */
+  public boolean conflictsWithOutput(Path path) {
+    Path relative = pathTransform(path).normalize();
+    if (getAllFiles().containsKey(relative) || directories.contains(relative)) {
+      return true;
+    }
+    for (Path ancestor = relative; ancestor != null; ancestor = ancestor.getParent()) {
+      if (symlinks.containsKey(ancestor)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Returns the action's relative symlinks, keyed by input-root-relative paths. */
+  public ImmutableMap<Path, Path> getInputSymlinks() {
+    getAllFiles();
+    return symlinks;
+  }
+
+  /** Returns relative links whose targets are staged with the persistent worker's tool files. */
+  public ImmutableMap<Path, Path> getToolSymlinks() {
+    if (getInputSymlinks().isEmpty()) {
+      return ImmutableMap.of();
+    }
+
+    Path root = opRoot.toAbsolutePath().normalize();
+    Set<Path> toolTargets = new HashSet<>();
+    for (Path tool : getToolInputs().keySet()) {
+      for (Path path = tool.toAbsolutePath().normalize();
+          path.startsWith(root) && !path.equals(root) && toolTargets.add(path);
+          path = path.getParent()) {
+        // A directory is staged when it contains a tool file.
+      }
+    }
+
+    ImmutableMap.Builder<Path, Path> toolSymlinks = ImmutableMap.builder();
+    symlinks.forEach(
+        (link, target) -> {
+          if (isStagedToolTarget(root, link, target, toolTargets)) {
+            toolSymlinks.put(link, target);
+          }
+        });
+    return toolSymlinks.build();
+  }
+
+  private boolean isStagedToolTarget(Path root, Path link, Path target, Set<Path> toolTargets) {
+    Path parent = root.resolve(link).getParent();
+    Path resolved = parent.resolve(target).normalize();
+    if (!toolTargets.contains(resolved)) {
+      return false;
+    }
+
+    // Check intermediate components before resolving "..", so a link never traverses
+    // another symlink on the way to a tool file or directory.
+    for (int i = 0; i < target.getNameCount() - 1; i++) {
+      parent = parent.resolve(target.getName(i)).normalize();
+      if (!parent.startsWith(root) || !directories.contains(root.relativize(parent))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /** Returns input sizes from the already-loaded Merkle tree without filesystem metadata calls. */
   public ImmutableMap<Path, Long> getInputSizes() {
     if (inputSizes == null) {
@@ -113,7 +181,10 @@ public class InputsIndexer {
       Directory rootDir = proxyDirs.get(DigestUtil.toDigest(tree.getRootDigest()));
 
       Path fsRelative = fs.getPath(".");
-      files = getFilesFromDir(fsRelative, rootDir, accumulator).build();
+      ImmutableMap.Builder<Path, Path> linkAccumulator = ImmutableMap.builder();
+      collectInputs(fsRelative, rootDir, accumulator, linkAccumulator);
+      files = accumulator.build();
+      symlinks = linkAccumulator.build();
     }
     return files;
   }
@@ -125,8 +196,19 @@ public class InputsIndexer {
         .build();
   }
 
-  private ImmutableMap.Builder<Path, FileNode> getFilesFromDir(
-      Path dirPath, Directory dir, ImmutableMap.Builder<Path, FileNode> acc) {
+  private void collectInputs(
+      Path dirPath,
+      Directory dir,
+      ImmutableMap.Builder<Path, FileNode> acc,
+      ImmutableMap.Builder<Path, Path> linkAccumulator) {
+    directories.add(dirPath.normalize());
+    for (var link : dir.getSymlinksList()) {
+      Path path = dirPath.resolve(link.getName()).normalize();
+      Path target = fs.getPath(link.getTarget());
+      if (isRelativeInputSymlink(path, target)) {
+        linkAccumulator.put(path, target);
+      }
+    }
     dir.getFilesList()
         .forEach(
             fileNode -> {
@@ -138,11 +220,32 @@ public class InputsIndexer {
     dir.getDirectoriesList()
         .forEach(
             dirNode ->
-                getFilesFromDir(
+                collectInputs(
                     dirPath.resolve(dirNode.getName()),
                     this.proxyDirs.get(dirNode.getDigest()),
-                    acc));
-    return acc;
+                    acc,
+                    linkAccumulator));
+  }
+
+  private boolean isRelativeInputSymlink(Path path, Path target) {
+    if (path.isAbsolute()
+        || path.toString().isEmpty()
+        || path.startsWith("..")
+        || target.isAbsolute()
+        || target.toString().isEmpty()) {
+      return false;
+    }
+
+    // The server validates the declared symlink graph. Also check lexical containment
+    // here before projecting the link from the action root into a reused worker root.
+    Path resolved = path.getParent() == null ? fs.getPath("") : path.getParent();
+    for (Path component : target) {
+      resolved = resolved.resolve(component).normalize();
+      if (resolved.startsWith("..")) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static boolean isToolInput(FileNode fileNode) {
