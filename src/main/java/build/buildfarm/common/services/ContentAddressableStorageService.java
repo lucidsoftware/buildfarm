@@ -20,7 +20,6 @@ import static com.google.common.util.concurrent.Futures.allAsList;
 import static com.google.common.util.concurrent.Futures.catching;
 import static com.google.common.util.concurrent.Futures.transform;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
-import static io.grpc.Status.NOT_FOUND;
 import static java.lang.String.format;
 import static java.util.concurrent.TimeUnit.MICROSECONDS;
 
@@ -347,50 +346,29 @@ public class ContentAddressableStorageService
 
           @Override
           public void onError(Throwable t) {
-            // general translation for these sorts of things?
-            if (t instanceof NoSuchFileException) {
-              t =
-                  NOT_FOUND
-                      .withDescription(
-                          String.format("Blob not found: %s", DigestUtil.toString(blobDigest)))
-                      .asException();
-            }
-            responseObserver.onError(t);
+            responseObserver.onError(chunkingStatus(t).asException());
           }
         },
         TracingMetadataUtils.fromCurrentContext());
   }
 
-  private static class FutureObserver<T> implements FutureCallback<T> {
-    private final StreamObserver<T> observer;
-
-    FutureObserver(StreamObserver<T> observer) {
-      this.observer = observer;
+  private static Status chunkingStatus(Throwable failure) {
+    CASBackpressureException backpressure = CASBackpressureException.findInCauseChain(failure);
+    if (backpressure != null) {
+      return backpressure.toStatus();
     }
-
-    @Override
-    public void onSuccess(T response) {
-      observer.onNext(response);
-      observer.onCompleted();
+    if (failure instanceof NoSuchFileException) {
+      return Status.NOT_FOUND.withDescription(failure.getMessage());
     }
-
-    @SuppressWarnings("NullableProblems")
-    @Override
-    public void onFailure(Throwable t) {
-      // maybe too specific
-      if (t instanceof IllegalArgumentException e || t instanceof DigestMismatchException) {
-        t = Status.INVALID_ARGUMENT.withDescription(t.getMessage()).asException();
-      } else {
-        t = Status.fromThrowable(t).asException();
-      }
-      observer.onError(t);
+    if (failure instanceof IllegalArgumentException || failure instanceof DigestMismatchException) {
+      return Status.INVALID_ARGUMENT.withDescription(failure.getMessage());
     }
+    return Status.fromThrowable(failure);
   }
 
   @Override
   public void spliceBlob(
       SpliceBlobRequest request, StreamObserver<SpliceBlobResponse> responseObserver) {
-    // probably swap this to a future...
     ListenableFuture<Digest> digestFuture =
         instance.spliceBlob(
             DigestUtil.fromDigest(request.getBlobDigest(), request.getDigestFunction()),
@@ -398,11 +376,19 @@ public class ContentAddressableStorageService
             request.getChunkingFunction(),
             TracingMetadataUtils.fromCurrentContext());
     addCallback(
-        transform(
-            digestFuture,
-            digest -> SpliceBlobResponse.newBuilder().setBlobDigest(digest).build(),
-            directExecutor()),
-        new FutureObserver<>(responseObserver),
+        digestFuture,
+        new FutureCallback<>() {
+          @Override
+          public void onSuccess(Digest digest) {
+            responseObserver.onNext(SpliceBlobResponse.newBuilder().setBlobDigest(digest).build());
+            responseObserver.onCompleted();
+          }
+
+          @Override
+          public void onFailure(Throwable t) {
+            responseObserver.onError(chunkingStatus(t).asException());
+          }
+        },
         directExecutor());
   }
 }

@@ -1035,15 +1035,21 @@ public class StubInstance extends InstanceBase {
       StreamObserver<Digest> responseObserver,
       RequestMetadata requestMetadata) {
     throwIfStopped();
-    SplitBlobResponse response =
-        deadlined(casBlockingStub)
-            .withInterceptors(attachMetadataInterceptor(requestMetadata))
-            .splitBlob(
-                SplitBlobRequest.newBuilder()
-                    .setBlobDigest(DigestUtil.toDigest(digest))
-                    .setDigestFunction(digest.getDigestFunction())
-                    .setChunkingFunction(chunkingFunction)
-                    .build());
+    SplitBlobResponse response;
+    try {
+      response =
+          deadlined(casBlockingStub)
+              .withInterceptors(attachMetadataInterceptor(requestMetadata))
+              .splitBlob(
+                  SplitBlobRequest.newBuilder()
+                      .setBlobDigest(DigestUtil.toDigest(digest))
+                      .setDigestFunction(digest.getDigestFunction())
+                      .setChunkingFunction(chunkingFunction)
+                      .build());
+    } catch (StatusRuntimeException e) {
+      responseObserver.onError(e);
+      return;
+    }
     for (Digest chunkDigest : response.getChunkDigestsList()) {
       responseObserver.onNext(chunkDigest);
     }

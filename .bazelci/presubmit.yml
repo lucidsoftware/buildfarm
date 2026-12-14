@@ -190,6 +190,7 @@ tasks:
   content_defined_chunking:
     name: Content Defined Chunking
     platform: ubuntu2004
+    bazel: 9.3.0
     shell_commands:
     - python3 -m unittest discover -s .bazelci -p 'test_ingest_grpc_logs.py'
     - export CACHE_TEST=true

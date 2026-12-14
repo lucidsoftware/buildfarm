@@ -106,7 +106,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
-import com.google.common.io.ByteStreams;
+import com.google.common.io.ByteSource;
 import com.google.common.util.concurrent.AsyncCallable;
 import com.google.common.util.concurrent.AsyncFunction;
 import com.google.common.util.concurrent.FutureCallback;
@@ -132,7 +132,6 @@ import io.netty.handler.codec.http.QueryStringDecoder;
 import io.prometheus.client.Counter;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -2197,14 +2196,6 @@ public abstract class NodeInstance extends InstanceBase {
 
   protected abstract Logger getLogger();
 
-  private static BatchUpdateBlobsRequest.Request chunkToRequest(Blob chunk) {
-    return BatchUpdateBlobsRequest.Request.newBuilder()
-        .setDigest(DigestUtil.toDigest(chunk.getDigest()))
-        .setData(chunk.getData())
-        .setCompressor(Compressor.Value.IDENTITY)
-        .build();
-  }
-
   @VisibleForTesting
   Iterator<Blob> createBlobChunker(
       ChunkingFunction.Value chunkingFunction, DigestUtil digestUtil, InputStream in) {
@@ -2230,13 +2221,10 @@ public abstract class NodeInstance extends InstanceBase {
       RequestMetadata requestMetadata) {
     HashFunction hashFn = HashFunction.get(digest.getDigestFunction());
     DigestUtil digestUtil = new DigestUtil(hashFn);
-    // TODO route through chunkingFunction
     try (InputStream input =
         newBlobInput(
             Compressor.Value.IDENTITY, digest, /* offset= */ 0, 10, DAYS, requestMetadata)) {
-      // need to specify hash
       Iterator<Blob> chunkIterator = createBlobChunker(chunkingFunction, digestUtil, input);
-      // need to translate RuntimeException...
       Set<build.bazel.remote.execution.v2.Digest> seen = new HashSet<>();
       try {
         while (chunkIterator.hasNext()) {
@@ -2247,20 +2235,15 @@ public abstract class NodeInstance extends InstanceBase {
           }
           build.bazel.remote.execution.v2.Digest reDigest = DigestUtil.toDigest(chunkDigest);
           digestObserver.onNext(reDigest);
-          // banal, still no benefit to batch on workers
-          if (!seen.contains(reDigest)) {
-            // need to push this into a future
-            if (!containsBlob(chunkDigest, null, requestMetadata)) {
-              putBlob(
-                  this,
-                  Compressor.Value.IDENTITY,
-                  chunkDigest,
-                  chunk.getData(),
-                  1,
-                  SECONDS,
-                  requestMetadata);
-            }
-            seen.add(reDigest);
+          if (seen.add(reDigest) && !containsBlob(chunkDigest, null, requestMetadata)) {
+            putBlob(
+                this,
+                Compressor.Value.IDENTITY,
+                chunkDigest,
+                chunk.getData(),
+                1,
+                SECONDS,
+                requestMetadata);
           }
         }
       } catch (RuntimeException e) {
@@ -2322,13 +2305,7 @@ public abstract class NodeInstance extends InstanceBase {
     }
 
     try {
-      // docs indicate that we should be able to check for this digest and just return it if it
-      // exists
       build.bazel.remote.execution.v2.Digest digest = DigestUtil.toDigest(expectedBlobDigest);
-      // we could potentially store these as 'virtual entries', respond immediately, and collate
-      // them for the rest
-      // absolutely no reason to actually read these blobs, we just return NOT_FOUND when one entry
-      // goes away on the read, which needs to be virtual-aware
       if (containsBlob(expectedBlobDigest, digest.toBuilder(), requestMetadata)) {
         return immediateFuture(digest);
       }
@@ -2351,22 +2328,29 @@ public abstract class NodeInstance extends InstanceBase {
       Digest expectedBlobDigest,
       Iterable<build.bazel.remote.execution.v2.Digest> chunkDigests,
       RequestMetadata requestMetadata)
-      throws IOException, InterruptedException {
-    // does the chunking function even matter here??
+      throws IOException {
     DigestFunction.Value digestFunction = expectedBlobDigest.getDigestFunction();
     Write write =
         getBlobWrite(
             Compressor.Value.IDENTITY, expectedBlobDigest, UUID.randomUUID(), requestMetadata);
-    try (OutputStream out = write.getOutput(1, DAYS, () -> {})) {
-      for (build.bazel.remote.execution.v2.Digest chunkDigest : chunkDigests) {
-        Digest inDigest = DigestUtil.fromDigest(chunkDigest, digestFunction);
-        try (InputStream in =
-            newBlobInput(
-                Compressor.Value.IDENTITY, inDigest, /* offset= */ 0, 1, DAYS, requestMetadata)) {
-          ByteStreams.copy(in, out);
-        }
-      }
-    }
-    return write.getFuture();
+    ByteSource source =
+        ByteSource.concat(
+            Iterables.transform(
+                chunkDigests,
+                chunkDigest ->
+                    new ByteSource() {
+                      @Override
+                      public InputStream openStream() throws IOException {
+                        return newBlobInput(
+                            Compressor.Value.IDENTITY,
+                            DigestUtil.fromDigest(chunkDigest, digestFunction),
+                            /* offset= */ 0,
+                            1,
+                            DAYS,
+                            requestMetadata);
+                      }
+                    }));
+    return WritesHelper.streamIntoWriteFuture(
+        source::openStream, write, expectedBlobDigest, 1, DAYS);
   }
 }

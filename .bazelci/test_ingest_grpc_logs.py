@@ -525,14 +525,9 @@ class FixtureTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         harness = (root / ".bazelci/test_buildfarm_container.sh").read_text()
         # Exercise only log handling, not server startup or process cleanup.
-        definitions = (
-            harness[harness.index("parse_grpc_logs(){") : harness.index("# Trap EXIT")]
-            + harness[
-                harness.index("calculate_cache_statistics(){") : harness.index(
-                    "\nstart_server_and_worker\n"
-                )
-            ]
-        )
+        definitions = harness[
+            harness.index("parse_grpc_logs(){") : harness.index("\nstart_server_and_worker\n")
+        ]
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             decoder = directory / "tools_remote/bazel-bin/remote_client"

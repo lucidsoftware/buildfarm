@@ -48,3 +48,49 @@ absolute Bazel/Bazelisk executable, then run
 `.bazelci/run_content_defined_chunking_test.sh`. Logs, manifest, version, and
 isolated build state are retained there for diagnosis. The fixture action uses
 `/bin/cat` and a shell on the local host and worker, not a compiler toolchain.
+
+## Prometheus during a CDC trial
+
+Enable the existing gRPC metrics on both the server and workers and scrape each
+process's Prometheus endpoint.
+
+```yaml
+server:
+  grpcMetrics:
+    enabled: true
+    provideLatencyHistograms: true
+worker:
+  grpcMetrics:
+    enabled: true
+    provideLatencyHistograms: true
+```
+
+Use RPC completion rates to verify that CDC is active and see which calls fail.
+Keep the scrape targets distinct to see the server and worker sides of
+`SplitBlob`.
+
+```promql
+sum by (instance, grpc_method, grpc_code) (
+  rate(grpc_server_handled_total{grpc_method=~"SplitBlob|SpliceBlob"}[5m])
+)
+```
+
+Use the latency histogram to track the cost of splitting and splicing.
+
+```promql
+histogram_quantile(0.95, sum by (instance, grpc_method, le) (
+  rate(grpc_server_handled_latency_seconds_bucket{grpc_method=~"SplitBlob|SpliceBlob"}[5m])
+))
+```
+
+- `io_bytes_read_sum` on the server and `io_bytes_read_total` on workers count
+  payload bytes served on the read path. `io_bytes_write_sum` counts ByteStream
+  write payloads on each receiving process.
+- `missing_blobs_sum` counts missing digests across ordinary blob and chunk
+  lookups. The worker's `cas_size` and `cas_entry_count` show storage usage and
+  entry growth during the trial.
+- These byte metrics aggregate traffic on each endpoint. Measuring bytes by
+  connection path or measuring gRPC and transport overhead requires separate
+  network measurements. Use Bazel's gRPC log to identify chunk fetches, uploads,
+  and whole-blob transfers. Prometheus has no CDC-specific series for chunk
+  reuse, internal splice-copy bytes, or client fallback.
