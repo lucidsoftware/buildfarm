@@ -22,6 +22,7 @@ import static build.buildfarm.common.Errors.VIOLATION_TYPE_MISSING;
 import static build.buildfarm.common.Trees.enumerateTreeFileDigests;
 import static build.buildfarm.instance.Utils.putBlob;
 import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Throwables.propagateIfInstanceOf;
 import static com.google.common.net.HttpHeaders.AUTHORIZATION;
 import static com.google.common.util.concurrent.Futures.catchingAsync;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
@@ -43,6 +44,7 @@ import build.bazel.remote.execution.v2.BatchReadBlobsResponse.Response;
 import build.bazel.remote.execution.v2.BatchUpdateBlobsRequest;
 import build.bazel.remote.execution.v2.BatchUpdateBlobsResponse;
 import build.bazel.remote.execution.v2.CacheCapabilities;
+import build.bazel.remote.execution.v2.ChunkingFunction;
 import build.bazel.remote.execution.v2.Command;
 import build.bazel.remote.execution.v2.Compressor;
 import build.bazel.remote.execution.v2.DigestFunction;
@@ -66,6 +68,8 @@ import build.buildfarm.actioncache.ActionCache;
 import build.buildfarm.cas.ContentAddressableStorage;
 import build.buildfarm.cas.ContentAddressableStorage.Blob;
 import build.buildfarm.cas.DigestMismatchException;
+import build.buildfarm.cas.FastCDCChunker;
+import build.buildfarm.cas.RepMaxCDCChunker;
 import build.buildfarm.common.BuildfarmExecutors;
 import build.buildfarm.common.CasIndexResults;
 import build.buildfarm.common.DigestUtil;
@@ -77,6 +81,7 @@ import build.buildfarm.common.Size;
 import build.buildfarm.common.TokenizableIterator;
 import build.buildfarm.common.TreeIterator.DirectoryEntry;
 import build.buildfarm.common.Write;
+import build.buildfarm.common.Write.WriteCompleteException;
 import build.buildfarm.common.WritesHelper;
 import build.buildfarm.common.config.BuildfarmConfigs;
 import build.buildfarm.common.function.IOSupplier;
@@ -101,6 +106,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
+import com.google.common.io.ByteSource;
 import com.google.common.util.concurrent.AsyncCallable;
 import com.google.common.util.concurrent.AsyncFunction;
 import com.google.common.util.concurrent.FutureCallback;
@@ -121,6 +127,7 @@ import io.grpc.Status;
 import io.grpc.StatusException;
 import io.grpc.protobuf.StatusProto;
 import io.grpc.stub.ServerCallStreamObserver;
+import io.grpc.stub.StreamObserver;
 import io.netty.handler.codec.http.QueryStringDecoder;
 import io.prometheus.client.Counter;
 import java.io.IOException;
@@ -133,6 +140,7 @@ import java.nio.file.NoSuchFileException;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -443,10 +451,7 @@ public abstract class NodeInstance extends InstanceBase {
 
   @Override
   public Write getBlobWrite(
-      Compressor.Value compressor,
-      build.buildfarm.v1test.Digest digest,
-      UUID uuid,
-      RequestMetadata requestMetadata)
+      Compressor.Value compressor, Digest digest, UUID uuid, RequestMetadata requestMetadata)
       throws EntryLimitException {
     return contentAddressableStorage.getWrite(compressor, digest, uuid, requestMetadata);
   }
@@ -593,6 +598,9 @@ public abstract class NodeInstance extends InstanceBase {
                 SECONDS,
                 requestMetadata);
         blobDigestsBuilder.add(DigestUtil.toDigest(responseDigest));
+      } catch (WriteCompleteException e) {
+        // write is complete, nothing to do here
+        blobDigestsBuilder.add(digest);
       } catch (StatusException e) {
         if (exception == null) {
           exception = new PutAllBlobsException();
@@ -640,11 +648,10 @@ public abstract class NodeInstance extends InstanceBase {
   protected abstract int getTreeMaxPageSize();
 
   protected abstract TokenizableIterator<DirectoryEntry> createTreeIterator(
-      String reason, build.buildfarm.v1test.Digest rootDigest, String pageToken);
+      String reason, Digest rootDigest, String pageToken);
 
   @Override
-  public String getTree(
-      build.buildfarm.v1test.Digest rootDigest, int pageSize, String pageToken, Tree.Builder tree) {
+  public String getTree(Digest rootDigest, int pageSize, String pageToken, Tree.Builder tree) {
     tree.setRootDigest(rootDigest);
 
     if (pageSize == 0) {
@@ -2188,4 +2195,162 @@ public abstract class NodeInstance extends InstanceBase {
   public abstract void deregisterWorker(String workerName);
 
   protected abstract Logger getLogger();
+
+  @VisibleForTesting
+  Iterator<Blob> createBlobChunker(
+      ChunkingFunction.Value chunkingFunction, DigestUtil digestUtil, InputStream in) {
+    if (chunkingFunction == ChunkingFunction.Value.FAST_CDC_2020) {
+      return new FastCDCChunker(
+          digestUtil,
+          in,
+          configs.getServer().getFastCdc2020AvgChunkSizeBytes(),
+          configs.getServer().getFastCdc2020Normalization());
+    }
+    if (chunkingFunction == ChunkingFunction.Value.REP_MAX_CDC) {
+      return new RepMaxCDCChunker(digestUtil, in);
+    }
+    throw new UnsupportedOperationException(
+        format("chunking_function '%s' is not supported", chunkingFunction));
+  }
+
+  @Override
+  public void splitBlob(
+      Digest digest,
+      ChunkingFunction.Value chunkingFunction,
+      StreamObserver<build.bazel.remote.execution.v2.Digest> digestObserver,
+      RequestMetadata requestMetadata) {
+    HashFunction hashFn = HashFunction.get(digest.getDigestFunction());
+    DigestUtil digestUtil = new DigestUtil(hashFn);
+    try (InputStream input =
+        newBlobInput(
+            Compressor.Value.IDENTITY, digest, /* offset= */ 0, 10, DAYS, requestMetadata)) {
+      Iterator<Blob> chunkIterator = createBlobChunker(chunkingFunction, digestUtil, input);
+      Set<build.bazel.remote.execution.v2.Digest> seen = new HashSet<>();
+      try {
+        while (chunkIterator.hasNext()) {
+          Blob chunk = chunkIterator.next();
+          Digest chunkDigest = chunk.getDigest();
+          if (chunkDigest.getSize() == 0) {
+            continue;
+          }
+          build.bazel.remote.execution.v2.Digest reDigest = DigestUtil.toDigest(chunkDigest);
+          digestObserver.onNext(reDigest);
+          if (seen.add(reDigest) && !containsBlob(chunkDigest, null, requestMetadata)) {
+            putBlob(
+                this,
+                Compressor.Value.IDENTITY,
+                chunkDigest,
+                chunk.getData(),
+                1,
+                SECONDS,
+                requestMetadata);
+          }
+        }
+      } catch (RuntimeException e) {
+        // hasNext will throw io exception if input stream failed
+        propagateIfInstanceOf(e.getCause(), IOException.class);
+        throw e;
+      }
+      digestObserver.onCompleted();
+    } catch (IOException | InterruptedException | StatusException e) {
+      log.log(
+          Level.WARNING,
+          format("Split %s, %s failed", DigestUtil.toString(digest), chunkingFunction),
+          e);
+      digestObserver.onError(e);
+    }
+  }
+
+  @VisibleForTesting
+  long getMinimumBlobSize(ChunkingFunction.Value chunkingFunction) {
+    if (chunkingFunction == ChunkingFunction.Value.FAST_CDC_2020) {
+      // Blobs smaller than max_chunk_size (avg_chunk_size_bytes * 4) SHOULD be uploaded
+      // without chunking. We'll take SHOULD a bit more seriously here.
+      return configs.getServer().getFastCdc2020AvgChunkSizeBytes() * 4L;
+    }
+    if (chunkingFunction == ChunkingFunction.Value.REP_MAX_CDC) {
+      return 512 * 1024L;
+    }
+    throw new UnsupportedOperationException(
+        format("chunking_function '%s' is not supported", chunkingFunction));
+  }
+
+  @Override
+  public ListenableFuture<build.bazel.remote.execution.v2.Digest> spliceBlob(
+      Digest expectedBlobDigest,
+      Iterable<build.bazel.remote.execution.v2.Digest> chunkDigests,
+      ChunkingFunction.Value chunkingFunction,
+      RequestMetadata requestMetadata) {
+    long minimumBlobSize = getMinimumBlobSize(chunkingFunction);
+    if (expectedBlobDigest.getSize() < minimumBlobSize) {
+      return immediateFailedFuture(
+          new IllegalArgumentException(
+              format(
+                  "Blob size %d < minimum size %d.",
+                  expectedBlobDigest.getSize(), minimumBlobSize)));
+    }
+
+    long accumulatedSize = 0;
+    for (build.bazel.remote.execution.v2.Digest chunkDigest : chunkDigests) {
+      accumulatedSize += chunkDigest.getSizeBytes();
+    }
+    if (accumulatedSize != expectedBlobDigest.getSize()) {
+      // we must not start the write. if we had less than the amount, it would hang and consume
+      // charge size
+      return immediateFailedFuture(
+          new IllegalArgumentException(
+              format(
+                  "Splice chunks size %d cannot represent %s",
+                  accumulatedSize, DigestUtil.toString(expectedBlobDigest))));
+    }
+
+    try {
+      build.bazel.remote.execution.v2.Digest digest = DigestUtil.toDigest(expectedBlobDigest);
+      if (containsBlob(expectedBlobDigest, digest.toBuilder(), requestMetadata)) {
+        return immediateFuture(digest);
+      }
+
+      return transform(
+          writeSpliceBlob(expectedBlobDigest, chunkDigests, requestMetadata),
+          size -> digest,
+          directExecutor());
+    } catch (InterruptedException | IOException e) {
+      log.log(
+          Level.WARNING,
+          format(
+              "Splice of %s, %s failed", DigestUtil.toString(expectedBlobDigest), chunkingFunction),
+          e);
+      return immediateFailedFuture(e);
+    }
+  }
+
+  private ListenableFuture<Long> writeSpliceBlob(
+      Digest expectedBlobDigest,
+      Iterable<build.bazel.remote.execution.v2.Digest> chunkDigests,
+      RequestMetadata requestMetadata)
+      throws IOException {
+    DigestFunction.Value digestFunction = expectedBlobDigest.getDigestFunction();
+    Write write =
+        getBlobWrite(
+            Compressor.Value.IDENTITY, expectedBlobDigest, UUID.randomUUID(), requestMetadata);
+    ByteSource source =
+        ByteSource.concat(
+            Iterables.transform(
+                chunkDigests,
+                chunkDigest ->
+                    new ByteSource() {
+                      @Override
+                      public InputStream openStream() throws IOException {
+                        return newBlobInput(
+                            Compressor.Value.IDENTITY,
+                            DigestUtil.fromDigest(chunkDigest, digestFunction),
+                            /* offset= */ 0,
+                            1,
+                            DAYS,
+                            requestMetadata);
+                      }
+                    }));
+    return WritesHelper.streamIntoWriteFuture(
+        source::openStream, write, expectedBlobDigest, 1, DAYS);
+  }
 }

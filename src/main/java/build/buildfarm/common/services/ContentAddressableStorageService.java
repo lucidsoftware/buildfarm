@@ -36,6 +36,11 @@ import build.bazel.remote.execution.v2.FindMissingBlobsRequest;
 import build.bazel.remote.execution.v2.FindMissingBlobsResponse;
 import build.bazel.remote.execution.v2.GetTreeRequest;
 import build.bazel.remote.execution.v2.GetTreeResponse;
+import build.bazel.remote.execution.v2.SpliceBlobRequest;
+import build.bazel.remote.execution.v2.SpliceBlobResponse;
+import build.bazel.remote.execution.v2.SplitBlobRequest;
+import build.bazel.remote.execution.v2.SplitBlobResponse;
+import build.buildfarm.cas.DigestMismatchException;
 import build.buildfarm.common.CASBackpressureException;
 import build.buildfarm.common.DigestUtil;
 import build.buildfarm.common.config.BuildfarmConfigs;
@@ -51,6 +56,7 @@ import io.grpc.Status;
 import io.grpc.Status.Code;
 import io.grpc.stub.StreamObserver;
 import io.prometheus.client.Histogram;
+import java.nio.file.NoSuchFileException;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.stream.Collectors;
@@ -311,5 +317,78 @@ public class ContentAddressableStorageService
     }
 
     getInstanceTree(instance, rootDigest, request.getPageToken(), pageSize, responseObserver);
+  }
+
+  @Override
+  public void splitBlob(
+      SplitBlobRequest request, StreamObserver<SplitBlobResponse> responseObserver) {
+    build.buildfarm.v1test.Digest blobDigest =
+        DigestUtil.fromDigest(request.getBlobDigest(), request.getDigestFunction());
+    instance.splitBlob(
+        blobDigest,
+        request.getChunkingFunction(),
+        new StreamObserver<>() {
+          SplitBlobResponse.Builder response =
+              SplitBlobResponse.newBuilder()
+                  // TODO translate unknown to something else
+                  .setChunkingFunction(request.getChunkingFunction());
+
+          @Override
+          public void onNext(Digest digest) {
+            response.addChunkDigests(digest);
+          }
+
+          @Override
+          public void onCompleted() {
+            responseObserver.onNext(response.build());
+            responseObserver.onCompleted();
+          }
+
+          @Override
+          public void onError(Throwable t) {
+            responseObserver.onError(chunkingStatus(t).asException());
+          }
+        },
+        TracingMetadataUtils.fromCurrentContext());
+  }
+
+  private static Status chunkingStatus(Throwable failure) {
+    CASBackpressureException backpressure = CASBackpressureException.findInCauseChain(failure);
+    if (backpressure != null) {
+      return backpressure.toStatus();
+    }
+    if (failure instanceof NoSuchFileException) {
+      return Status.NOT_FOUND.withDescription(failure.getMessage());
+    }
+    if (failure instanceof IllegalArgumentException || failure instanceof DigestMismatchException) {
+      return Status.INVALID_ARGUMENT.withDescription(failure.getMessage());
+    }
+    return Status.fromThrowable(failure);
+  }
+
+  @Override
+  public void spliceBlob(
+      SpliceBlobRequest request, StreamObserver<SpliceBlobResponse> responseObserver) {
+    ListenableFuture<Digest> digestFuture =
+        instance.spliceBlob(
+            DigestUtil.fromDigest(request.getBlobDigest(), request.getDigestFunction()),
+            request.getChunkDigestsList(),
+            request.getChunkingFunction(),
+            TracingMetadataUtils.fromCurrentContext());
+    addCallback(
+        digestFuture,
+        new FutureCallback<>() {
+          @Override
+          public void onSuccess(Digest digest) {
+            responseObserver.onNext(SpliceBlobResponse.newBuilder().setBlobDigest(digest).build());
+            responseObserver.onCompleted();
+          }
+
+          @Override
+          public void onFailure(Throwable t) {
+            responseObserver.onError(chunkingStatus(t).asException());
+          }
+        },
+        directExecutor());
   }
 }

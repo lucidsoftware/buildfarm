@@ -30,6 +30,16 @@ BUILDFARM_WORKER_CONFIG=$BUILDFARM_CONFIG
 
 GRPC_LOGS1="/tmp/parsed-grpc.log"
 GRPC_LOGS2="/tmp/parsed-grpc2.log"
+RAW_GRPC_LOGS1=${RAW_GRPC_LOGS1:-src/test/many/grpc.log}
+RAW_GRPC_LOGS2=${RAW_GRPC_LOGS2:-src/test/many/grpc2.log}
+if [ "${CACHE_EXPECTATIONS:-baseline}" = cdc ]; then
+    RAW_GRPC_LOGS_UPLOAD="$CDC_ARTIFACTS/upload.grpc.log"
+    GRPC_LOGS_UPLOAD="$CDC_ARTIFACTS/upload.grpc.json"
+    RAW_GRPC_LOGS1="$CDC_ARTIFACTS/cold.grpc.log"
+    RAW_GRPC_LOGS2="$CDC_ARTIFACTS/cached.grpc.log"
+    GRPC_LOGS1="$CDC_ARTIFACTS/cold.grpc.json"
+    GRPC_LOGS2="$CDC_ARTIFACTS/cached.grpc.json"
+fi
 
 ensure_server_is_up(){
     # We cannot do a test build until the server is properly started.
@@ -134,25 +144,38 @@ init_grpc_parser(){
     if [ "${CACHE_TEST:-false}" = true ]; then
         echo "Fetch tools_remote from git"
 
-        git clone https://github.com/bazelbuild/tools_remote.git
-        cd tools_remote;
-        git reset --hard $SHA1_TOOLS_REMOTE
+        local tools_remote_repo=https://github.com/bazelbuild/tools_remote.git
+        if [ "${CACHE_EXPECTATIONS:-baseline}" = cdc ]; then
+            tools_remote_repo=https://github.com/buildfarm/tools_remote.git
+        fi
+        git clone "$tools_remote_repo"
+        pushd tools_remote
+        git reset --hard "$SHA1_TOOLS_REMOTE"
         ../bazel build //:remote_client
-        cd /buildfarm;
+        popd
     fi
 }
 parse_grpc_logs(){
     if [ "${CACHE_TEST:-false}" = true ]; then
         echo "Parse grpc log"
-        ./tools_remote/bazel-bin/remote_client --grpc_log src/test/many/grpc.log printlog --format_json > $GRPC_LOGS1
-        ./tools_remote/bazel-bin/remote_client --grpc_log src/test/many/grpc2.log printlog --format_json > $GRPC_LOGS2
-        calculate_cache_statistics "$GRPC_LOGS1" "$GRPC_LOGS2"
+        ./tools_remote/bazel-bin/remote_client --grpc_log "$RAW_GRPC_LOGS1" printlog --format_json > "$GRPC_LOGS1"
+        ./tools_remote/bazel-bin/remote_client --grpc_log "$RAW_GRPC_LOGS2" printlog --format_json > "$GRPC_LOGS2"
+        if [ "${CACHE_EXPECTATIONS:-baseline}" = cdc ]; then
+            ./tools_remote/bazel-bin/remote_client --grpc_log "$RAW_GRPC_LOGS_UPLOAD" printlog --format_json > "$GRPC_LOGS_UPLOAD"
+            calculate_cache_statistics "$GRPC_LOGS_UPLOAD" "$GRPC_LOGS1" "$GRPC_LOGS2"
+        else
+            calculate_cache_statistics "$GRPC_LOGS1" "$GRPC_LOGS2"
+        fi
     fi
 }
 
 calculate_cache_statistics(){
     echo "Calculating cache statistics..."
-    ./.bazelci/ingest_grpc_logs.py $1 $2
+    if [ "${CACHE_EXPECTATIONS:-baseline}" = cdc ]; then
+        python3 ./.bazelci/ingest_grpc_logs.py --cdc-manifest "$CDC_ARTIFACTS/manifest.json" "$1" "$2" "$3"
+    else
+        python3 ./.bazelci/ingest_grpc_logs.py "$1" "$2"
+    fi
 }
 start_server_and_worker
 

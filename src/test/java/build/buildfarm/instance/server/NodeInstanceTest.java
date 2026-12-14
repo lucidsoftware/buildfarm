@@ -38,6 +38,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import build.bazel.remote.execution.v2.ActionResult;
+import build.bazel.remote.execution.v2.ChunkingFunction;
 import build.bazel.remote.execution.v2.Command;
 import build.bazel.remote.execution.v2.Compressor;
 import build.bazel.remote.execution.v2.Directory;
@@ -51,6 +52,10 @@ import build.bazel.remote.execution.v2.SymlinkNode;
 import build.bazel.remote.execution.v2.Tree;
 import build.buildfarm.actioncache.ActionCache;
 import build.buildfarm.cas.ContentAddressableStorage;
+import build.buildfarm.cas.ContentAddressableStorage.Blob;
+import build.buildfarm.cas.FastCDCChunker;
+import build.buildfarm.cas.MemoryCAS;
+import build.buildfarm.cas.RepMaxCDCChunker;
 import build.buildfarm.common.CasIndexResults;
 import build.buildfarm.common.DigestUtil;
 import build.buildfarm.common.DigestUtil.ActionKey;
@@ -1297,6 +1302,7 @@ public class NodeInstanceTest {
     verifyNoMoreInteractions(httpURLConnection);
     verify(url, times(1)).openConnection();
   }
+
   @Test
   public void fetchBlobMultiMirrorFailoverSucceeds() throws Exception {
     // First mirror returns HTTP 200 but the body stream throws mid-read, exercising the async
@@ -1486,5 +1492,66 @@ public class NodeInstanceTest {
     assertThat(preconditionFailure.getViolationsCount()).isEqualTo(0);
     // ~referenceCount (enumeration) + 1 memoized scan; a non-memoized scan would ~double it.
     assertThat(innerFetches[0]).isAtMost(referenceCount + 3);
+  }
+
+  @Test
+  public void repMaxCdcUsesRepMaxCDCChunkerAndMinimumBlobSize() {
+    NodeInstance instance = new DummyServerInstance();
+
+    assertThat(
+            instance.createBlobChunker(
+                build.bazel.remote.execution.v2.ChunkingFunction.Value.REP_MAX_CDC,
+                DIGEST_UTIL,
+                ByteString.EMPTY.newInput()))
+        .isInstanceOf(RepMaxCDCChunker.class);
+    assertThat(
+            instance.createBlobChunker(
+                build.bazel.remote.execution.v2.ChunkingFunction.Value.FAST_CDC_2020,
+                DIGEST_UTIL,
+                ByteString.EMPTY.newInput()))
+        .isInstanceOf(FastCDCChunker.class);
+    assertThat(
+            instance.getMinimumBlobSize(
+                build.bazel.remote.execution.v2.ChunkingFunction.Value.REP_MAX_CDC))
+        .isEqualTo(512 * 1024L);
+    assertThat(
+            instance.getMinimumBlobSize(
+                build.bazel.remote.execution.v2.ChunkingFunction.Value.FAST_CDC_2020))
+        .isEqualTo(2 * 1024 * 1024L);
+  }
+
+  @Test
+  public void spliceBlobCanRetryAfterMissingChunkWithoutCommittingPartialBlob() throws Exception {
+    MemoryCAS cas = new MemoryCAS(4 * 1024 * 1024);
+    NodeInstance instance = new DummyServerInstance(cas, null);
+    RequestMetadata metadata = RequestMetadata.getDefaultInstance();
+    Blob first = new Blob(ByteString.copyFrom(new byte[128 * 1024]), DIGEST_UTIL);
+    Blob second = new Blob(ByteString.copyFromUtf8("x".repeat(256 * 1024)), DIGEST_UTIL);
+    ByteString contents = first.getData().concat(second.getData()).concat(first.getData());
+    Digest digest = DIGEST_UTIL.compute(contents);
+    var chunks =
+        ImmutableList.of(
+            DigestUtil.toDigest(first.getDigest()),
+            DigestUtil.toDigest(second.getDigest()),
+            DigestUtil.toDigest(first.getDigest()));
+    cas.put(first);
+
+    ExecutionException missing =
+        assertThrows(
+            ExecutionException.class,
+            () ->
+                instance
+                    .spliceBlob(digest, chunks, ChunkingFunction.Value.REP_MAX_CDC, metadata)
+                    .get(5, TimeUnit.SECONDS));
+    assertThat(missing).hasCauseThat().isInstanceOf(NoSuchFileException.class);
+    assertThat(cas.get(digest)).isNull();
+
+    cas.put(second);
+    assertThat(
+            instance
+                .spliceBlob(digest, chunks, ChunkingFunction.Value.REP_MAX_CDC, metadata)
+                .get(5, TimeUnit.SECONDS))
+        .isEqualTo(DigestUtil.toDigest(digest));
+    assertThat(cas.get(digest).getData()).isEqualTo(contents);
   }
 }
