@@ -59,6 +59,8 @@ public final class WorkerKey {
    */
   @Getter private final SortedMap<Path, HashCode> workerFilesWithHashes;
 
+  @Getter private final ImmutableMap<Path, Path> toolSymlinks;
+
   @Getter private final Path toolRoot;
 
   /** If true, the workers run inside a sandbox. Returns true if workers are sandboxed. */
@@ -83,6 +85,7 @@ public final class WorkerKey {
       String mnemonic,
       HashCode workerFilesCombinedHash,
       SortedMap<Path, HashCode> workerFilesWithHashes,
+      ImmutableMap<Path, Path> toolSymlinks,
       boolean sandboxed,
       boolean cancellable) {
     this(
@@ -93,6 +96,7 @@ public final class WorkerKey {
         mnemonic,
         workerFilesCombinedHash,
         workerFilesWithHashes,
+        toolSymlinks,
         sandboxed,
         cancellable,
         WorkerResources.Profile.NONE);
@@ -106,6 +110,7 @@ public final class WorkerKey {
       String mnemonic,
       HashCode workerFilesCombinedHash,
       SortedMap<Path, HashCode> workerFilesWithHashes,
+      ImmutableMap<Path, Path> toolSymlinks,
       boolean sandboxed,
       boolean cancellable,
       WorkerResources.Profile resourceProfile) {
@@ -121,6 +126,7 @@ public final class WorkerKey {
     this.workerFilesCombinedHash = Preconditions.checkNotNull(workerFilesCombinedHash);
     // Not part of hash
     this.workerFilesWithHashes = Preconditions.checkNotNull(workerFilesWithHashes);
+    this.toolSymlinks = Preconditions.checkNotNull(toolSymlinks);
     this.toolRoot = execRoot.resolve(workerFilesCombinedHash.toString());
 
     this.hash = calculateHashCode();
@@ -135,6 +141,7 @@ public final class WorkerKey {
         mnemonic,
         workerFilesCombinedHash,
         workerFilesWithHashes,
+        toolSymlinks,
         sandboxed,
         cancellable,
         profile);

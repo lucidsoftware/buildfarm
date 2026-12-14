@@ -23,8 +23,10 @@ import build.buildfarm.v1test.QueueEntry;
 import build.buildfarm.v1test.QueuedOperationMetadata;
 import build.buildfarm.v1test.Tree;
 import build.buildfarm.v1test.WorkerExecutedMetadata;
+import build.buildfarm.worker.persistent.FetchResult;
 import com.google.longrunning.Operation;
 import java.nio.file.Path;
+import org.jspecify.annotations.Nullable;
 
 public final class ExecutionContext {
   final ExecuteResponse.Builder executeResponse;
@@ -39,6 +41,7 @@ public final class ExecutionContext {
   public final Claim claim;
   final WorkerExecutedMetadata.Builder workerExecutedMetadata;
   final boolean marketExecution;
+  @Nullable final FetchResult fetchResult;
 
   private ExecutionContext(
       ExecuteResponse.Builder executeResponse,
@@ -52,7 +55,8 @@ public final class ExecutionContext {
       QueueEntry queueEntry,
       Claim claim,
       WorkerExecutedMetadata.Builder workerExecutedMetadata,
-      boolean marketExecution) {
+      boolean marketExecution,
+      @Nullable FetchResult fetchResult) {
     this.executeResponse = executeResponse;
     this.operation = operation;
     this.metadata = metadata;
@@ -65,6 +69,7 @@ public final class ExecutionContext {
     this.claim = claim;
     this.workerExecutedMetadata = workerExecutedMetadata;
     this.marketExecution = marketExecution;
+    this.fetchResult = fetchResult;
   }
 
   public static final class Builder {
@@ -80,6 +85,7 @@ public final class ExecutionContext {
     private Claim claim;
     private WorkerExecutedMetadata.Builder workerExecutedMetadata;
     private boolean marketExecution;
+    private FetchResult fetchResult;
 
     private Builder(
         ExecuteResponse.Builder executeResponse,
@@ -93,7 +99,8 @@ public final class ExecutionContext {
         QueueEntry queueEntry,
         Claim claim,
         WorkerExecutedMetadata.Builder workerExecutedMetadata,
-        boolean marketExecution) {
+        boolean marketExecution,
+        @Nullable FetchResult fetchResult) {
       this.executeResponse = executeResponse;
       this.operation = operation;
       this.metadata = metadata;
@@ -106,6 +113,7 @@ public final class ExecutionContext {
       this.claim = claim;
       this.workerExecutedMetadata = workerExecutedMetadata;
       this.marketExecution = marketExecution;
+      this.fetchResult = fetchResult;
     }
 
     public Builder setOperation(Operation operation) {
@@ -158,6 +166,11 @@ public final class ExecutionContext {
       return this;
     }
 
+    public Builder setFetchResult(FetchResult fetchResult) {
+      this.fetchResult = fetchResult;
+      return this;
+    }
+
     public ExecutionContext build() {
       return new ExecutionContext(
           executeResponse,
@@ -171,7 +184,8 @@ public final class ExecutionContext {
           queueEntry,
           claim,
           workerExecutedMetadata,
-          marketExecution);
+          marketExecution,
+          fetchResult);
     }
   }
 
@@ -188,7 +202,8 @@ public final class ExecutionContext {
         /* queueEntry= */ null,
         /* claim= */ null,
         /* workerExecutedMetadata= */ WorkerExecutedMetadata.newBuilder(),
-        /* marketExecution= */ false);
+        /* marketExecution= */ false,
+        /* fetchResult= */ null);
   }
 
   public Builder toBuilder() {
@@ -204,6 +219,7 @@ public final class ExecutionContext {
         queueEntry,
         claim,
         workerExecutedMetadata,
-        marketExecution);
+        marketExecution,
+        fetchResult);
   }
 }

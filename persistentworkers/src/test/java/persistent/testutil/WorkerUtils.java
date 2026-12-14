@@ -31,6 +31,7 @@ public class WorkerUtils {
         "TestOp-Adder",
         HashCode.fromInt(0),
         ImmutableSortedMap.of(),
+        ImmutableMap.of(),
         false,
         false);
   }
